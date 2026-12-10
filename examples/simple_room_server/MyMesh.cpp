@@ -769,6 +769,23 @@ void MyMesh::begin(FILESYSTEM *fs) {
 #endif
 #if ROOM_MEMBERS_ACTIVE
   _members.load(&_post_store);
+  // import persisted ACL entries (admins, explicitly authorised members) that the register does not know yet,
+  // e.g. after the first start of custom.2 on an existing installation
+  {
+    bool added = false;
+    for (int i = 0; i < acl.getNumClients(); i++) {
+      ClientInfo* c = acl.getClientByIdx(i);
+      if ((c->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) continue;
+      if (_members.find(c->id.pub_key)) continue;
+      MemberRecord* m = _members.getOrCreate(c->id.pub_key, 0);   // first_seen unknown
+      if (m) {
+        m->role = c->permissions & PERM_ACL_ROLE_MASK;
+        m->flags |= MF_EXPLICIT;
+        added = true;
+      }
+    }
+    if (added) _members.save();
+  }
 #endif
 
   // establish default-scope
