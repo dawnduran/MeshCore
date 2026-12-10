@@ -112,6 +112,12 @@ struct RepeatStats {
 };
 #endif
 
+#if defined(ETHERNET_NET_CONFIG) && ROOM_PERSIST_ACTIVE
+// custom.4a: network settings (static IP / DHCP / NTP) stored in the post store FS
+#define ROOM_NET_CONFIG_ACTIVE 1
+#include <helpers/nrf52/EthernetNetConfig.h>
+#endif
+
 #if defined(ROOM_BATT_WARN) && ROOM_BATT_WARN && ROOM_PERSIST_ACTIVE
 // custom.3: battery warning posted to all room members (below 50 % and below 30 %)
 #define ROOM_BATT_WARN_ACTIVE 1
@@ -145,6 +151,8 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t _persisted_seq;     // all posts with seq < this have been handed to the store
   unsigned long _next_clock_save;
   uint32_t _clock_fwd_secs;     // last automatic forward correction by an admin login (0 = none)
+  int32_t _clock_ntp_delta;     // last NTP result: + = clock moved forward, - = clock ahead (left as is)
+  bool _clock_ntp_seen;
   uint32_t _confirm_code;      // one-time code for destructive store commands
   unsigned long _confirm_expiry;
   uint8_t _confirm_action;
@@ -196,6 +204,11 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void checkBattery();
   bool handleBattCommand(char* command, char* reply);
   static uint8_t battPercent(uint16_t mv);
+#endif
+#if ROOM_NET_CONFIG_ACTIVE
+  EthNetConfig* _netcfg;
+  bool saveNetConfig();
+  bool handleNetCommand(char* command, char* reply);
 #endif
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
@@ -307,6 +320,10 @@ public:
 
   void setLoggingOn(bool enable) override { _logging = enable; }
   void setCliOutput(Print* out) { _cli_out = out; }
+#if ROOM_NET_CONFIG_ACTIVE
+  void setNetConfig(EthNetConfig* cfg);     // loads /room/net into cfg (defaults if missing); keeps the pointer
+  void applyNetworkTime(uint32_t epoch);    // NTP result: moves the clock forward only
+#endif
 
   void eraseLogFile() override {
     _fs->remove(PACKET_LOG_FILE);

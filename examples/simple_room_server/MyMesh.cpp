@@ -975,6 +975,11 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _next_seq = _persisted_seq = 0;
   _next_clock_save = 0;
   _clock_fwd_secs = 0;
+  _clock_ntp_delta = 0;
+  _clock_ntp_seen = false;
+#if ROOM_NET_CONFIG_ACTIVE
+  _netcfg = NULL;
+#endif
   _confirm_code = 0;
   _confirm_expiry = 0;
   _confirm_action = 0;
@@ -1341,6 +1346,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       addSystemPost(msg);
       snprintf(reply, MAX_POST_TEXT_LEN, "OK");
     }
+#if ROOM_NET_CONFIG_ACTIVE
+  } else if (handleNetCommand(command, reply)) {
+    // custom.4a: eth.ip / eth.dhcp / eth.config / ntp.*
+#endif
 #if ROOM_BATT_WARN_ACTIVE
   } else if (handleBattCommand(command, reply)) {
     // custom.3: room.batt
@@ -1463,6 +1472,114 @@ bool MyMesh::handleBattCommand(char* command, char* reply) {
     strcpy(reply, "ERR: room.batt [warn on|off|test]");
   }
   return true;
+}
+#endif
+
+
+#if ROOM_NET_CONFIG_ACTIVE
+#define NET_FILE  "/room/net"
+
+void MyMesh::setNetConfig(EthNetConfig* cfg) {
+  _netcfg = cfg;
+  ethNetConfigDefaults(cfg);
+  if (_post_store.getState() != PostStore::ST_OK) return;
+  EthNetConfig tmp;
+  uint8_t buf[sizeof(EthNetConfig) + 4];
+  int n = _post_store.readFile(NET_FILE, buf, sizeof(buf));
+  if (n != (int)sizeof(EthNetConfig) + 4) return;
+  uint32_t crc;
+  memcpy(&crc, &buf[sizeof(EthNetConfig)], 4);
+  if (crc != PostStore::crc32(buf, sizeof(EthNetConfig))) return;
+  memcpy(&tmp, buf, sizeof(tmp));
+  if (tmp.version != ETH_NETCFG_VERSION) return;
+  tmp.ntp_host[ETH_NTP_HOST_LEN - 1] = 0;
+  if (tmp.mode == ETH_MODE_STATIC && ethValidateStatic(tmp.ip, tmp.mask, tmp.gw, tmp.dns) != NULL) tmp.mode = ETH_MODE_DHCP;
+  if (!ethNtpHostValid(tmp.ntp_host)) strcpy(tmp.ntp_host, "pool.ntp.org");
+  *cfg = tmp;
+}
+
+bool MyMesh::saveNetConfig() {
+  if (_netcfg == NULL || _post_store.getState() != PostStore::ST_OK) return false;
+  uint8_t buf[sizeof(EthNetConfig) + 4];
+  memcpy(buf, _netcfg, sizeof(EthNetConfig));
+  uint32_t crc = PostStore::crc32(buf, sizeof(EthNetConfig));
+  memcpy(&buf[sizeof(EthNetConfig)], &crc, 4);
+  return _post_store.writeFileAtomic(NET_FILE, buf, sizeof(buf));
+}
+
+void MyMesh::applyNetworkTime(uint32_t epoch) {
+  if (epoch < 1735689600UL) return;   // before 2025-01-01: implausible
+  uint32_t now_ts = getRTCClock()->getCurrentTime();
+  _clock_ntp_seen = true;
+  if (epoch > now_ts + 2) {
+    getRTCClock()->setCurrentTime(epoch);
+    _post_store.saveClock(epoch);
+    _clock_ntp_delta = (int32_t)(epoch - now_ts);
+  } else if (now_ts > epoch + 2) {
+    // never move the clock back: new posts must stay newer than everything clients have synced
+    _clock_ntp_delta = -(int32_t)(now_ts - epoch);
+  } else {
+    _clock_ntp_delta = 0;
+  }
+}
+
+// eth.ip <ip> <mask> <gateway> [dns] | eth.dhcp | eth.config | ntp.set <host|ip> | ntp.on | ntp.off
+bool MyMesh::handleNetCommand(char* command, char* reply) {
+  if (strncmp(command, "eth.", 4) != 0 && strncmp(command, "ntp.", 4) != 0) return false;
+  if (_netcfg == NULL) { strcpy(reply, "ERR - network config not available"); return true; }
+  if (strncmp(command, "eth.ip ", 7) == 0) {
+    uint8_t ip[4], mask[4], gw[4], dns[4];
+    const char* p = ethParseIp(command + 7, ip);
+    if (p) { while (*p == ' ') p++; p = ethParseIp(p, mask); }
+    if (p) { while (*p == ' ') p++; p = ethParseIp(p, gw); }
+    if (!p) { strcpy(reply, "ERR - usage: eth.ip <ip> <mask> <gateway> [dns]"); return true; }
+    while (*p == ' ') p++;
+    if (*p) {
+      p = ethParseIp(p, dns);
+      if (!p || *p) { strcpy(reply, "ERR - bad dns"); return true; }
+    } else {
+      memcpy(dns, gw, 4);
+    }
+    const char* err = ethValidateStatic(ip, mask, gw, dns);
+    if (err) { sprintf(reply, "ERR - %s", err); return true; }
+    _netcfg->mode = ETH_MODE_STATIC;
+    memcpy(_netcfg->ip, ip, 4); memcpy(_netcfg->mask, mask, 4); memcpy(_netcfg->gw, gw, 4); memcpy(_netcfg->dns, dns, 4);
+    char a[16];
+    ethFmtIp(a, ip);
+    if (saveNetConfig()) sprintf(reply, "OK - static IP %s saved, active after reboot (undo: eth.dhcp)", a);
+    else strcpy(reply, "ERR - could not save");
+    return true;
+  }
+  if (strcmp(command, "eth.dhcp") == 0) {
+    _netcfg->mode = ETH_MODE_DHCP;
+    strcpy(reply, saveNetConfig() ? "OK - DHCP saved, active after reboot" : "ERR - could not save");
+    return true;
+  }
+  if (strcmp(command, "eth.config") == 0) {
+    if (_netcfg->mode == ETH_MODE_STATIC) {
+      char a[16], b[16], g[16], d[16];
+      ethFmtIp(a, _netcfg->ip); ethFmtIp(b, _netcfg->mask); ethFmtIp(g, _netcfg->gw); ethFmtIp(d, _netcfg->dns);
+      snprintf(reply, MAX_POST_TEXT_LEN, "saved: static %s mask=%s gw=%s dns=%s ntp=%s %s", a, b, g, d,
+               _netcfg->ntp_on ? "on" : "off", _netcfg->ntp_host);
+    } else {
+      snprintf(reply, MAX_POST_TEXT_LEN, "saved: dhcp ntp=%s %s", _netcfg->ntp_on ? "on" : "off", _netcfg->ntp_host);
+    }
+    return true;
+  }
+  if (strncmp(command, "ntp.set ", 8) == 0) {
+    const char* h = command + 8;
+    while (*h == ' ') h++;
+    if (!ethNtpHostValid(h)) { strcpy(reply, "ERR - bad host name"); return true; }
+    strcpy(_netcfg->ntp_host, h);
+    strcpy(reply, saveNetConfig() ? "OK - NTP host saved (ntp.sync to test)" : "ERR - could not save");
+    return true;
+  }
+  if (strcmp(command, "ntp.on") == 0 || strcmp(command, "ntp.off") == 0) {
+    _netcfg->ntp_on = command[5] == 'n';
+    strcpy(reply, saveNetConfig() ? (_netcfg->ntp_on ? "OK - NTP on" : "OK - NTP off") : "ERR - could not save");
+    return true;
+  }
+  return false;   // eth.status / ntp.sync / ntp.status are answered by the Ethernet layer
 }
 #endif
 
@@ -1627,8 +1744,11 @@ void MyMesh::persistPendingPosts() {
 bool MyMesh::handleStoreCommand(char* command, char* reply) {
   if (strcmp(command, "room.clock") == 0) {
     DateTime dt = DateTime(getRTCClock()->getCurrentTime());
-    sprintf(reply, "%02d:%02d:%02d %d.%d.%d UTC, last auto-correction by admin login: +%lus",
-            dt.hour(), dt.minute(), dt.second(), dt.day(), dt.month(), dt.year(), (unsigned long)_clock_fwd_secs);
+    char ntp[32];
+    if (_clock_ntp_seen) snprintf(ntp, sizeof(ntp), "%+lds", (long)_clock_ntp_delta);
+    else strcpy(ntp, "none");
+    sprintf(reply, "%02d:%02d:%02d %d.%d.%d UTC, last correction: admin login +%lus, ntp %s",
+            dt.hour(), dt.minute(), dt.second(), dt.day(), dt.month(), dt.year(), (unsigned long)_clock_fwd_secs, ntp);
     return true;
   }
   if (strcmp(command, "room.store") == 0) {

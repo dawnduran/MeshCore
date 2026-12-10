@@ -31,6 +31,30 @@ static EthernetServer ethernet_server(ETHERNET_TCP_PORT);
 static EthernetClient ethernet_client;
 static volatile bool ethernet_running = false;
 
+#ifdef ETHERNET_NET_CONFIG
+// custom.4a: static IP / DHCP and NTP. 'ethernet_cfg' is filled (and kept up to date) by the
+// application before ethernet_start_task(); IP changes take effect after a reboot.
+#include <helpers/nrf52/EthernetNetConfig.h>
+#include <Dns.h>
+static EthNetConfig ethernet_cfg;
+typedef void (*EthernetTimeCallback)(uint32_t epoch_secs);
+static EthernetTimeCallback ethernet_on_time = NULL;
+static EthernetUDP ethernet_ntp_udp;
+static bool ethernet_ntp_waiting = false;
+static unsigned long ethernet_ntp_next = 0;        // millis() of the next query
+static unsigned long ethernet_ntp_sent = 0;
+static IPAddress ethernet_ntp_ip;
+static unsigned long ethernet_ntp_ip_at = 0;       // when the host name was resolved (0 = not yet)
+static uint32_t ethernet_ntp_last_ok = 0;          // epoch of the last good answer
+static unsigned long ethernet_ntp_last_ok_ms = 0;
+static const char* ethernet_ntp_last_err = "not yet";
+#define ETHERNET_NTP_INTERVAL_MS   (6UL * 3600UL * 1000UL)
+#define ETHERNET_NTP_RETRY_MS      (5UL * 60UL * 1000UL)
+#define ETHERNET_NTP_TIMEOUT_MS    3000UL
+#define ETHERNET_NTP_DNS_MS        (24UL * 3600UL * 1000UL)
+#define ETHERNET_NTP_LOCAL_PORT    8123
+#endif
+
 #ifdef ETHERNET_CLI_LOGIN
 // custom.2: login for the (unencrypted) telnet CLI, with rate limiting and idle timeout.
 // USB serial stays open (physical access = recovery path).
@@ -75,6 +99,27 @@ static void ethernet_task(void* param) {
   Serial.printf("ETH: MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
+#ifdef ETHERNET_NET_CONFIG
+  if (ethernet_cfg.mode == ETH_MODE_STATIC) {
+    IPAddress ip(ethernet_cfg.ip[0], ethernet_cfg.ip[1], ethernet_cfg.ip[2], ethernet_cfg.ip[3]);
+    IPAddress dns(ethernet_cfg.dns[0], ethernet_cfg.dns[1], ethernet_cfg.dns[2], ethernet_cfg.dns[3]);
+    IPAddress gw(ethernet_cfg.gw[0], ethernet_cfg.gw[1], ethernet_cfg.gw[2], ethernet_cfg.gw[3]);
+    IPAddress mask(ethernet_cfg.mask[0], ethernet_cfg.mask[1], ethernet_cfg.mask[2], ethernet_cfg.mask[3]);
+    Ethernet.begin(mac, ip, dns, gw, mask);
+    if (Ethernet.hardwareStatus() == EthernetNoHardware) {
+      Serial.println("ETH: Hardware not found, giving up");
+      vTaskDelete(NULL);
+      return;
+    }
+    Serial.printf("ETH: static IP: %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
+    Serial.printf("ETH: Listening on TCP port %d\n", ETHERNET_TCP_PORT);
+    ethernet_server.begin();
+    ethernet_ntp_next = millis() + 15000;   // first NTP query shortly after start
+    ethernet_running = true;
+    vTaskDelete(NULL);
+    return;
+  }
+#endif
   // Retry loop: keep trying until we get an IP
   while (!ethernet_running) {
     Serial.println("ETH: Attempting DHCP...");
@@ -97,6 +142,9 @@ static void ethernet_task(void* param) {
     Serial.printf("ETH: IP: %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
     Serial.printf("ETH: Listening on TCP port %d\n", ETHERNET_TCP_PORT);
     ethernet_server.begin();
+#ifdef ETHERNET_NET_CONFIG
+    ethernet_ntp_next = millis() + 15000;
+#endif
     ethernet_running = true;
   }
 
@@ -110,6 +158,39 @@ static void ethernet_start_task() {
 
 // Format ethernet status into reply buffer. Returns true if command was handled.
 static bool ethernet_handle_command(const char* command, char* reply) {
+#ifdef ETHERNET_NET_CONFIG
+  if (strcmp(command, "eth.status") == 0) {
+    uint8_t mac[6];
+    generateEthernetMac(mac);
+    if (!ethernet_running) {
+      sprintf(reply, "ETH: not connected (%s) mac=%02X:%02X:%02X:%02X:%02X:%02X",
+        ethernet_cfg.mode == ETH_MODE_STATIC ? "static" : "dhcp", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+      IPAddress ip = Ethernet.localIP(), m = Ethernet.subnetMask(), g = Ethernet.gatewayIP(), d = Ethernet.dnsServerIP();
+      sprintf(reply, "ETH: %s %u.%u.%u.%u:%d mask=%u.%u.%u.%u gw=%u.%u.%u.%u dns=%u.%u.%u.%u mac=%02X:%02X:%02X:%02X:%02X:%02X link=%s",
+        ethernet_cfg.mode == ETH_MODE_STATIC ? "static" : "dhcp", ip[0], ip[1], ip[2], ip[3], ETHERNET_TCP_PORT,
+        m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3], d[0], d[1], d[2], d[3],
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], Ethernet.linkStatus() == LinkON ? "up" : "down");
+    }
+    return true;
+  }
+  if (strcmp(command, "ntp.sync") == 0) {
+    if (!ethernet_running) { strcpy(reply, "ERR - ethernet not connected"); return true; }
+    ethernet_ntp_ip_at = 0;            // resolve the host name again
+    ethernet_ntp_next = millis();
+    strcpy(reply, "OK - NTP query started, see ntp.status");
+    return true;
+  }
+  if (strcmp(command, "ntp.status") == 0) {
+    if (ethernet_ntp_last_ok) {
+      sprintf(reply, "ntp=%s host=%s last ok %lus ago (%s)", ethernet_cfg.ntp_on ? "on" : "off", ethernet_cfg.ntp_host,
+        (unsigned long)((millis() - ethernet_ntp_last_ok_ms) / 1000), ethernet_ntp_last_err);
+    } else {
+      sprintf(reply, "ntp=%s host=%s no sync yet (%s)", ethernet_cfg.ntp_on ? "on" : "off", ethernet_cfg.ntp_host, ethernet_ntp_last_err);
+    }
+    return true;
+  }
+#else
   if (strcmp(command, "eth.status") == 0) {
     if (!ethernet_running) {
       strcpy(reply, "ETH: not connected");
@@ -119,8 +200,81 @@ static bool ethernet_handle_command(const char* command, char* reply) {
     }
     return true;
   }
+#endif
   return false;
 }
+
+#ifdef ETHERNET_NET_CONFIG
+// Non-blocking SNTP client (only the optional DNS lookup blocks, at most 2 s, once a day).
+static void ethernet_ntp_loop() {
+  if (!ethernet_cfg.ntp_on) return;
+  if (ethernet_ntp_waiting) {
+    int n = ethernet_ntp_udp.parsePacket();
+    if (n >= 48) {
+      uint8_t buf[48];
+      ethernet_ntp_udp.read(buf, 48);
+      ethernet_ntp_udp.stop();
+      ethernet_ntp_waiting = false;
+      uint8_t mode = buf[0] & 0x07, leap = buf[0] >> 6, stratum = buf[1];
+      uint32_t secs = ((uint32_t)buf[40] << 24) | ((uint32_t)buf[41] << 16) | ((uint32_t)buf[42] << 8) | buf[43];
+      if ((mode == 4 || mode == 5) && leap != 3 && stratum >= 1 && stratum <= 15 && secs > 2208988800UL) {
+        uint32_t epoch = secs - 2208988800UL;
+        if (((uint32_t)buf[44] & 0x80) != 0) epoch++;   // round by the fraction
+        ethernet_ntp_last_ok = epoch;
+        ethernet_ntp_last_ok_ms = millis();
+        ethernet_ntp_last_err = "ok";
+        if (ethernet_on_time) ethernet_on_time(epoch);
+        ethernet_ntp_next = millis() + ETHERNET_NTP_INTERVAL_MS;
+      } else {
+        ethernet_ntp_last_err = "invalid answer";
+        ethernet_ntp_next = millis() + ETHERNET_NTP_RETRY_MS;
+      }
+    } else if (n > 0) {
+      ethernet_ntp_udp.flush();
+    } else if (millis() - ethernet_ntp_sent > ETHERNET_NTP_TIMEOUT_MS) {
+      ethernet_ntp_udp.stop();
+      ethernet_ntp_waiting = false;
+      ethernet_ntp_last_err = "timeout";
+      ethernet_ntp_next = millis() + ETHERNET_NTP_RETRY_MS;
+    }
+    return;
+  }
+  if ((long)(millis() - ethernet_ntp_next) < 0) return;
+  ethernet_ntp_next = millis() + ETHERNET_NTP_RETRY_MS;   // in case anything below fails
+
+  uint8_t lit[4];
+  if (ethParseIp(ethernet_cfg.ntp_host, lit) != NULL) {
+    ethernet_ntp_ip = IPAddress(lit[0], lit[1], lit[2], lit[3]);
+  } else if (ethernet_ntp_ip_at == 0 || millis() - ethernet_ntp_ip_at > ETHERNET_NTP_DNS_MS) {
+    DNSClient dns;
+    dns.begin(Ethernet.dnsServerIP());
+    IPAddress res;
+    if (dns.getHostByName(ethernet_cfg.ntp_host, res, 2000) != 1) {
+      ethernet_ntp_last_err = "dns failed";
+      return;
+    }
+    ethernet_ntp_ip = res;
+    ethernet_ntp_ip_at = millis();
+    if (ethernet_ntp_ip_at == 0) ethernet_ntp_ip_at = 1;
+  }
+  if (!ethernet_ntp_udp.begin(ETHERNET_NTP_LOCAL_PORT)) {
+    ethernet_ntp_last_err = "no free socket";
+    return;
+  }
+  uint8_t pkt[48];
+  memset(pkt, 0, sizeof(pkt));
+  pkt[0] = 0x23;   // LI=0, version 4, mode 3 (client)
+  ethernet_ntp_udp.beginPacket(ethernet_ntp_ip, 123);
+  ethernet_ntp_udp.write(pkt, sizeof(pkt));
+  if (!ethernet_ntp_udp.endPacket()) {
+    ethernet_ntp_udp.stop();
+    ethernet_ntp_last_err = "send failed";
+    return;
+  }
+  ethernet_ntp_sent = millis();
+  ethernet_ntp_waiting = true;
+}
+#endif
 
 // Check for new TCP client connections, replacing any existing connection.
 // Use accept() (not available()) so we only see newly-accepted sockets;
@@ -163,6 +317,9 @@ static void ethernet_loop_maintain() {
     }
 #endif
     Ethernet.maintain();
+#ifdef ETHERNET_NET_CONFIG
+    ethernet_ntp_loop();
+#endif
   }
 }
 

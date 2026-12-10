@@ -38,6 +38,9 @@ static bool eth_check_admin_password(const char* pw) {
 #ifdef ETHERNET_ENABLED
 static char ethernet_command[MAX_POST_TEXT_LEN+1];
 #endif
+#if defined(ETHERNET_ENABLED) && defined(ETHERNET_NET_CONFIG)
+static void eth_on_network_time(uint32_t epoch) { the_mesh.applyNetworkTime(epoch); }
+#endif
 
 void setup() {
   Serial.begin(115200);
@@ -107,6 +110,10 @@ void setup() {
 #ifdef ETHERNET_ENABLED
   #ifdef ETHERNET_CLI_LOGIN
   ethernet_pw_check = eth_check_admin_password;
+  #endif
+  #ifdef ETHERNET_NET_CONFIG
+  the_mesh.setNetConfig(&ethernet_cfg);    // static IP / DHCP / NTP from /room/net
+  ethernet_on_time = eth_on_network_time;
   #endif
   ethernet_start_task();
 #endif
