@@ -323,6 +323,7 @@ public:
   void writeStatusJson(Print& out);         // custom.4b: status for the web interface
 #if ROOM_MEMBERS_ACTIVE
   void exportPostsTo(Print& out, char fmt) { exportPosts(out, fmt); }   // 'c' csv, 'j' json, 't' txt
+  void writeMembersJson(Print& out);        // custom.4c: member register for the web interface
 #endif
 #if ROOM_NET_CONFIG_ACTIVE
   void setNetConfig(EthNetConfig* cfg);     // loads /room/net into cfg (defaults if missing); keeps the pointer

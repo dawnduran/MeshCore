@@ -2027,6 +2027,31 @@ void MyMesh::printMemberLine(Print& out, MemberRecord* m) {
   out.write((const uint8_t*)line, strlen(line));
 }
 
+
+// custom.4c: member register as JSON array (strings escaped)
+void MyMesh::writeMembersJson(Print& out) {
+  char line[400], alias[80], dev[80], key[PUB_KEY_SIZE * 2 + 1];
+  out.write((const uint8_t*)"[", 1);
+  for (int i = 0; i < _members.count(); i++) {
+    MemberRecord* m = _members.byIdx(i);
+    ClientInfo* c = acl.getClient(m->pub_key, PUB_KEY_SIZE);
+    webEscape(alias, sizeof(alias), m->alias, 'j');
+    webEscape(dev, sizeof(dev), m->device_name, 'j');
+    mesh::Utils::toHex(key, m->pub_key, PUB_KEY_SIZE);
+    int n = snprintf(line, sizeof(line),
+      "%s{\"key\":\"%s\",\"alias\":\"%s\",\"device\":\"%s\",\"role\":\"%s\",\"blocked\":%s,\"explicit\":%s,\"own_pw\":%s,"
+      "\"no_shared\":%s,\"alias_locked\":%s,\"posts\":%u,\"last\":%lu,\"first\":%lu,\"in_acl\":%s,\"self\":%s}",
+      i ? "," : "", key, alias, dev, roleName(c ? c->permissions : m->role),
+      (m->flags & MF_BLOCKED) ? "true" : "false", (m->flags & MF_EXPLICIT) ? "true" : "false",
+      (m->flags & MF_HAS_PW) ? "true" : "false", (m->flags & MF_NO_SHARED) ? "true" : "false",
+      (m->flags & MF_ALIAS_LOCKED) ? "true" : "false", m->post_count,
+      (unsigned long)m->last_activity, (unsigned long)m->first_seen, c ? "true" : "false",
+      memcmp(m->pub_key, self_id.pub_key, PUB_KEY_SIZE) == 0 ? "true" : "false");
+    if (n > 0) out.write((const uint8_t*)line, n < (int)sizeof(line) ? n : (int)sizeof(line) - 1);
+  }
+  out.write((const uint8_t*)"]", 1);
+}
+
 // CSV/JSON string escaping into a line buffer
 static size_t appendEscaped(char* dest, size_t pos, size_t cap, const char* src, char fmt) {
   for (const char* p = src; *p && pos + 7 < cap; p++) {

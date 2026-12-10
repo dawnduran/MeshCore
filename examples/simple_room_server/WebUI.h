@@ -34,7 +34,11 @@ static const char WEB_STYLE[] =
   "h1{font-size:18px;margin:0}h2{font-size:15px;margin:0 0 8px}table{border-collapse:collapse;width:100%}"
   "td{padding:4px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{color:#5a6372;width:42%}"
   "button,a.b{background:#24415f;color:#fff;border:0;border-radius:6px;padding:7px 12px;text-decoration:none;cursor:pointer;display:inline-block;margin:2px}"
-  "input{padding:7px;border:1px solid #bbb;border-radius:6px;width:100%;box-sizing:border-box}.err{color:#b00020}.muted{color:#5a6372;font-size:13px}"
+  "input,select{padding:7px;border:1px solid #bbb;border-radius:6px;width:100%;box-sizing:border-box}.err{color:#b00020}.ok{color:#1b6e2a}.muted{color:#5a6372;font-size:13px}"
+  "nav{max-width:880px;margin:10px auto 0;padding:0 12px}.tab{background:#dde3ea;color:#24415f}.tab.on{background:#24415f;color:#fff}"
+  ".sm{padding:4px 8px;font-size:13px}.fi{width:auto;min-width:180px;margin-right:4px}.gh{font-weight:600;color:#24415f;padding-top:14px}"
+  ".post{border-bottom:1px solid #eee;padding:6px 0}.ph{font-size:14px}pre{background:#111;color:#ddd;padding:8px;border-radius:6px;max-height:360px;overflow:auto;white-space:pre-wrap}"
+  "form.row{display:flex;gap:6px;margin-top:8px}form.row input{flex:1}#msg{max-width:880px;margin:8px auto;padding:0 12px;min-height:1em}"
   "</style>";
 
 static void web_login_page(EthernetClient& c, const char* msg) {
@@ -56,35 +60,109 @@ static void web_login_page(EthernetClient& c, const char* msg) {
   web_print(c, "<p class=muted>Verbindung ohne Verschl&uuml;sselung (HTTP). Nur im Heimnetz verwenden.</p></section></main></body></html>");
 }
 
-static const char WEB_APP_JS[] =
-  "<script>(function(){var csrf=document.querySelector('meta[name=csrf]').content;"
-  "function el(t,x){var e=document.createElement(t);if(x!=null)e.textContent=x;return e}"
-  "function row(tb,k,v){var r=el('tr');r.appendChild(el('td',k));r.appendChild(el('td',v));tb.appendChild(r)}"
-  "function dur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+' d ':'')+h+' h '+m+' min'}"
-  "function show(j){var t=document.getElementById('st');t.textContent='';var tb=el('tbody');"
-  "row(tb,'Name',j.name);row(tb,'Firmware',j.ver+' ('+j.build+')');row(tb,'Laufzeit',dur(j.uptime));"
-  "row(tb,'Uhr (Ger\\u00e4t)',new Date(j.clock*1000).toLocaleString('de-DE'));"
-  "row(tb,'Akku',(j.batt_mv/1000).toFixed(2)+' V'+(j.batt_pct>=0?' (ca. '+j.batt_pct+' %)':''));"
-  "row(tb,'Funk',(j.freq_khz/1000).toFixed(3)+' MHz, BW '+(j.bw_hz/1000)+' kHz, SF'+j.sf+', CR'+j.cr+', '+j.tx+' dBm');"
-  "row(tb,'Empfang','Rauschen '+j.noise+' dBm, letztes RSSI '+j.rssi+' dBm, SNR '+(j.snr_x4/4).toFixed(2)+' dB');"
-  "row(tb,'Pakete','empfangen '+j.recv+', gesendet '+j.sent+', Sendezeit '+j.airtime+' s, Warteschlange '+j.queue);"
-  "row(tb,'Posts',j.posts+' / '+j.posts_max+' gespeichert, '+j.posted+' neu seit Start, '+j.pushes+' zugestellt');"
-  "if(j.store!==undefined)row(tb,'Speicher',j.store+', '+j.fs_used+' / '+j.fs_total+' B, letzte Schreibdauer '+j.wms+' ms');"
-  "if(j.members!==undefined)row(tb,'Mitglieder',j.members+' bekannt, '+j.clients+' verbunden');"
-  "if(j.repeat!==undefined)row(tb,'Repeater',(j.repeat?'an':'aus')+', weitergeleitet '+j.fwd+', verworfen: Hops '+j.drop_hops+', Region '+j.drop_region+', Schleife '+j.drop_loop+', Nachbarn '+j.neighbours);"
-  "if(j.batt_warn!==undefined)row(tb,'Akkuwarnung',(j.batt_warn?'an':'aus')+', gesendet: '+(['keine','50 %','30 %'][j.batt_warned]||'?'));"
-  "row(tb,'Uhrkorrektur','Admin-Login +'+j.clock_admin_fwd+' s, NTP '+j.clock_ntp_delta+' s');"
-  "if(j.eth){row(tb,'Ethernet',j.eth.mode+' '+j.eth.ip+', Gateway '+j.eth.gw+', MAC '+j.eth.mac);row(tb,'NTP',j.eth.ntp)}"
-  "t.appendChild(tb);document.getElementById('upd').textContent='Stand: '+new Date().toLocaleTimeString('de-DE')}"
-  "var tm=null;function later(ms){if(tm)clearTimeout(tm);tm=setTimeout(load,ms)}"
-  "function fail(m){document.getElementById('upd').textContent='Fehler beim Laden: '+m+' \u2013 neuer Versuch in 5 s';later(5000)}"
-  "function load(){fetch('/api/status',{credentials:'same-origin',headers:{'X-Poll':'1'}}).then(function(r){"
-  "if(r.status==401){document.getElementById('upd').textContent='Sitzung abgelaufen, bitte neu anmelden.';setTimeout(function(){location.href='/'},2000);return null}"
-  "if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(t){if(t===null)return;var x;"
-  "try{x=JSON.parse(t)}catch(e){throw new Error('ung\u00fcltige Daten ('+t.length+' Zeichen): '+t.slice(0,80))}"
-  "var j=x.room;j.eth=x.eth;show(j);later(15000)}).catch(function(e){fail(e&&e.message?e.message:String(e))})}"
-  "document.getElementById('lo').onclick=function(){fetch('/logout',{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf}})"
-  ".then(function(){location.href='/'})};load()})()</script>";
+static const char WEB_APP_JS[] = "<script>" R"JS((function(){
+var csrf=document.querySelector('meta[name=csrf]').content;
+function $(id){return document.getElementById(id)}
+function el(t,x,cls){var e=document.createElement(t);if(x!=null)e.textContent=x;if(cls)e.className=cls;return e}
+function row(tb,k,v){var r=el('tr');r.appendChild(el('td',k));r.appendChild(el('td',v));tb.appendChild(r)}
+function dur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+' d ':'')+h+' h '+m+' min'}
+function ts(t){return t?new Date(t*1000).toLocaleString('de-DE'):'-'}
+function msg(t,err){var m=$('msg');m.textContent=t;m.className=err?'err':'ok';if(t)setTimeout(function(){if(m.textContent==t)m.textContent=''},8000)}
+function get(u){return fetch(u,{credentials:'same-origin',headers:{'X-Poll':'1'}}).then(function(r){
+ if(r.status==401){location.href='/';throw new Error('Sitzung abgelaufen')}
+ if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(t){try{return JSON.parse(t)}catch(e){throw new Error('ungültige Daten ('+t.length+' Zeichen)')}})}
+// run a CLI command; handles "WARN ... Confirm in 60s: <cmd> <code>" with a confirmation dialog
+function cli(cmd,quiet){return fetch('/api/cli',{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf,'Content-Type':'application/x-www-form-urlencoded'},
+ body:'cmd='+encodeURIComponent(cmd)}).then(function(r){if(r.status==401){location.href='/';throw new Error('Sitzung abgelaufen')}return r.text()}).then(function(t){
+ var last=t.trim().split('\n').pop(),m=last.match(/WARN: (.*)\. Confirm in 60s: (.*)$/);
+ if(m){if(confirm('Achtung: '+m[1]+'\n\nWirklich ausführen?'))return cli(m[2],quiet);msg('Abgebrochen, nichts geändert.');return t}
+ if(!quiet)msg(last.replace(/^\s*-> /,''),/ERR/.test(last));return t})}
+// ---- tabs ----
+var tabs=['Status','Posts','Mitglieder','Einstellungen','Konsole'],cur='Status',st=null,tm=null;
+function show(name){cur=name;tabs.forEach(function(n){$('t_'+n).style.display=n==name?'':'none';$('b_'+n).className=n==name?'tab on':'tab'});
+ if(name=='Posts')loadPosts();if(name=='Mitglieder')loadMembers();if(name=='Einstellungen')renderSettings()}
+var nav=$('nav');tabs.forEach(function(n){var b=el('button',n,'tab');b.id='b_'+n;b.onclick=function(){show(n)};nav.appendChild(b)});
+// ---- status ----
+function renderStatus(j){var t=$('st');t.textContent='';var tb=el('tbody');
+ row(tb,'Name',j.name);row(tb,'Firmware',j.ver+' ('+j.build+')');row(tb,'Laufzeit',dur(j.uptime));row(tb,'Uhr (Gerät)',ts(j.clock));
+ row(tb,'Akku',(j.batt_mv/1000).toFixed(2)+' V'+(j.batt_pct>=0?' (ca. '+j.batt_pct+' %)':''));
+ row(tb,'Funk',(j.freq_khz/1000).toFixed(3)+' MHz, BW '+(j.bw_hz/1000)+' kHz, SF'+j.sf+', CR'+j.cr+', '+j.tx+' dBm');
+ row(tb,'Empfang','Rauschen '+j.noise+' dBm, letztes RSSI '+j.rssi+' dBm, SNR '+(j.snr_x4/4).toFixed(2)+' dB');
+ row(tb,'Pakete','empfangen '+j.recv+', gesendet '+j.sent+', Sendezeit '+j.airtime+' s, Warteschlange '+j.queue);
+ row(tb,'Posts',j.posts+' / '+j.posts_max+' gespeichert, '+j.posted+' neu seit Start, '+j.pushes+' zugestellt');
+ if(j.store!==undefined)row(tb,'Speicher',j.store+', '+j.fs_used+' / '+j.fs_total+' B, letzte Schreibdauer '+j.wms+' ms');
+ if(j.members!==undefined)row(tb,'Mitglieder',j.members+' bekannt, '+j.clients+' verbunden');
+ if(j.repeat!==undefined)row(tb,'Repeater',(j.repeat?'an':'aus')+', weitergeleitet '+j.fwd+', verworfen: Hops '+j.drop_hops+', Region '+j.drop_region+', Schleife '+j.drop_loop+', Nachbarn '+j.neighbours);
+ if(j.batt_warn!==undefined)row(tb,'Akkuwarnung',(j.batt_warn?'an':'aus')+', gesendet: '+(['keine','50 %','30 %'][j.batt_warned]||'?'));
+ row(tb,'Uhrkorrektur','Admin-Login +'+j.clock_admin_fwd+' s, NTP '+j.clock_ntp_delta+' s');
+ if(j.eth){row(tb,'Ethernet',j.eth.mode+' '+j.eth.ip+', Gateway '+j.eth.gw+', MAC '+j.eth.mac);row(tb,'NTP',j.eth.ntp)}
+ t.appendChild(tb);$('upd').textContent='Stand: '+new Date().toLocaleTimeString('de-DE')}
+function later(ms){if(tm)clearTimeout(tm);tm=setTimeout(loadStatus,ms)}
+function loadStatus(){get('/api/status').then(function(x){st=x.room;st.eth=x.eth;renderStatus(st);later(15000)})
+ .catch(function(e){$('upd').textContent='Fehler beim Laden: '+e.message+' – neuer Versuch in 5 s';later(5000)})}
+// ---- posts ----
+function loadPosts(){var box=$('pl');box.textContent='Lade…';get('/api/posts').then(function(a){box.textContent='';
+ if(!a.length){box.textContent='Keine Posts gespeichert.';return}
+ a.slice().reverse().forEach(function(p){var d=el('div',null,'post');var h=el('div',null,'ph');
+  h.appendChild(el('b',p.alias||p.device_name||p.author.slice(0,8)));h.appendChild(el('span',' '+ts(p.ts)+' · '+p.author.slice(0,8),'muted'));
+  d.appendChild(h);d.appendChild(el('div',p.text));box.appendChild(d)})}).catch(function(e){box.textContent='Fehler: '+e.message})}
+$('pf').onsubmit=function(e){e.preventDefault();var t=$('ptext').value.trim();if(!t)return;
+ cli('room.post '+t).then(function(r){if(!/ERR/.test(r)){$('ptext').value='';setTimeout(loadPosts,500)}})};
+// ---- members ----
+var roles={guest:'Gast',ro:'nur lesen',rw:'lesen/schreiben',admin:'Admin'};
+function act(label,f){var b=el('button',label,'sm');b.onclick=f;return b}
+function loadMembers(){var tb=$('ml');tb.textContent='';get('/api/members').then(function(a){
+ if(!a.length){var r=el('tr');r.appendChild(el('td','Keine Mitglieder.'));tb.appendChild(r);return}
+ a.forEach(function(m){if(m.self)return;var r=el('tr'),k=m.key;
+  var n=el('td');n.appendChild(el('b',m.alias||'-'));n.appendChild(el('div',(m.device||'')+' · '+k.slice(0,8),'muted'));r.appendChild(n);
+  var f=[roles[m.role]||m.role];if(m.blocked)f.push('gesperrt');if(m.own_pw)f.push('eigenes Passwort');if(m.no_shared)f.push('Raum-Passwort verboten');
+  r.appendChild(el('td',f.join(', ')));r.appendChild(el('td',m.posts+' Posts, zuletzt '+ts(m.last)));
+  var c=el('td');
+  c.appendChild(act('Alias',function(){var v=prompt('Neuer Alias für '+(m.alias||k.slice(0,8))+' (leer = Alias löschen):',m.alias);if(v===null)return;cli('member.alias '+k+' '+v.trim()).then(loadMembers)}));
+  c.appendChild(act('Rolle',function(){var v=prompt('Rolle: 0 = Gast, 1 = nur lesen, 2 = lesen/schreiben, 3 = Admin',({guest:0,ro:1,rw:2,admin:3})[m.role]);if(v===null)return;cli('member.role '+k+' '+v.trim()).then(loadMembers)}));
+  c.appendChild(act(m.blocked?'Entsperren':'Sperren',function(){cli('member.'+(m.blocked?'unblock ':'block ')+k).then(loadMembers)}));
+  if(m.own_pw)c.appendChild(act('Passwort zurücksetzen',function(){if(confirm('Eigenes Passwort von '+(m.alias||k.slice(0,8))+' löschen? Danach gilt wieder das Raum-Passwort.'))cli('member.passwd '+k).then(loadMembers)}));
+  c.appendChild(act('Entfernen',function(){cli('member.remove '+k).then(loadMembers)}));
+  r.appendChild(c);tb.appendChild(r)})}).catch(function(e){var r=el('tr');r.appendChild(el('td','Fehler: '+e.message));tb.appendChild(r)})}
+$('mf').onsubmit=function(e){e.preventDefault();var k=$('mkey').value.trim(),ro=$('mrole').value;if(!k)return;cli('member.add '+k+' '+ro).then(function(){$('mkey').value='';loadMembers()})};
+// ---- settings ----
+var SET=[
+ ['Roomserver',[['name','Name','text'],['owner.info','Besitzer-Info','text'],['guest.password','Raum-Passwort','secret'],
+  ['ro.password','Nur-Lesen-Passwort','secret'],['allow.read.only','Lesen ohne Passwort','sel',['on','off']],
+  ['lat','Breitengrad','text'],['lon','Längengrad','text'],['advert.loc','Position im Advert','sel',['none','share','prefs']],
+  ['advert.interval','Advert-Intervall (Minuten)','text'],['flood.advert.interval','Flood-Advert-Intervall (Stunden)','text']]],
+ ['Funk',[['radio','Frequenz,Bandbreite,SF,CR','text'],['tx','Sendeleistung (dBm)','text'],['af','Airtime-Faktor','text']]],
+ ['Repeater',[['repeat','Weiterleitung','sel',['on','off']],['loop.detect','Loop-Erkennung','sel',['off','minimal','moderate','strict']],
+  ['flood.max','Max. Hops (Flood)','text'],['flood.max.unscoped','Max. Hops ohne Region','text'],['flood.max.advert','Max. Hops für Adverts','text'],
+  ['txdelay','Sendeverzögerung Flood (Faktor)','text'],['direct.txdelay','Sendeverzögerung Direkt (Faktor)','text'],
+  ['rxdelay','Empfangsverzögerung (Basis)','text'],['multi.acks','Zusätzliche ACKs','text'],['path.hash.mode','Path-Hash-Modus (0=1 B, 1=2 B, 2=3 B)','text']]]];
+function val(t){var l=t.trim().split('\n').pop().replace(/^\s*-> ?/,'');if(/^(ERR|Err|Error|unknown|\?)/i.test(l))return null;return l.replace(/^> ?/,'')}
+function field(tb,f){var r=el('tr'),k=f[0];r.appendChild(el('td',f[1]));var c=el('td'),inp;
+ if(f[2]=='sel'){inp=el('select');f[3].forEach(function(o){var op=el('option',o);op.value=o;inp.appendChild(op)})}
+ else{inp=el('input');inp.type=f[2]=='secret'?'password':'text';inp.maxLength=f[2]=='secret'?15:60}
+ inp.className='fi';inp.disabled=true;c.appendChild(inp);
+ if(f[2]=='secret')c.appendChild(act('zeigen',function(){inp.type=inp.type=='password'?'text':'password'}));
+ var sv=act('Speichern',function(){var v=inp.value.trim();cli('set '+k+' '+v).then(function(){return cli('get '+k,true)}).then(function(t){var x=val(t);if(x!==null)inp.value=x;setTimeout(loadStatus,300)})});
+ c.appendChild(sv);r.appendChild(c);tb.appendChild(r);return function(){return cli('get '+k,true).then(function(t){var x=val(t);if(x===null){inp.value='';inp.placeholder='nicht verfügbar';sv.disabled=true}else{inp.value=x}inp.disabled=false})}}
+function renderSettings(){var b=$('sl');b.textContent='';var loaders=[];
+ SET.forEach(function(g){var h=el('tr');var th=el('td',g[0],'gh');th.colSpan=2;h.appendChild(th);b.appendChild(h);g[1].forEach(function(f){loaders.push(field(b,f))})});
+ var h=el('tr');var th=el('td','Administration','gh');th.colSpan=2;h.appendChild(th);b.appendChild(h);
+ var r=el('tr');r.appendChild(el('td','Admin-Passwort ändern'));var c=el('td');var pw=el('input');pw.type='password';pw.maxLength=15;pw.className='fi';c.appendChild(pw);
+ c.appendChild(act('Speichern',function(){var v=pw.value.trim();if(!v)return;if(confirm('Admin-Passwort wirklich ändern? Es gilt sofort für App, Telnet und Web.'))cli('password '+v).then(function(){pw.value=''})}));r.appendChild(c);b.appendChild(r);
+ function line(label,state,btns){var r=el('tr');r.appendChild(el('td',label));var c=el('td');c.appendChild(el('span',state+' '));btns.forEach(function(x){c.appendChild(x)});r.appendChild(c);b.appendChild(r)}
+ function run(cmd){return function(){cli(cmd).then(function(){setTimeout(loadStatus,300)})}}
+ if(st&&st.batt_warn!==undefined)line('Akkuwarnung',st.batt_warn?'an':'aus',[act(st.batt_warn?'Ausschalten':'Einschalten',run('room.batt warn '+(st.batt_warn?'off':'on'))),act('Testwarnung senden',run('room.batt test'))]);
+ if(st&&st.eth){line('NTP',st.eth.ntp,[act('Jetzt abfragen',run('ntp.sync')),act('Server ändern',function(){var v=prompt('NTP-Server (Name oder IP):','pool.ntp.org');if(v)cli('ntp.set '+v.trim())})]);
+  line('Netzwerk',st.eth.mode+' '+st.eth.ip,[act('Statische IP',function(){var v=prompt('IP Maske Gateway [DNS], mit Leerzeichen getrennt:',st.eth.ip+' 255.255.255.0 '+st.eth.gw+' '+st.eth.gw);if(v)cli('eth.ip '+v.trim())}),
+   act('DHCP',function(){if(confirm('Auf DHCP umstellen? Wird nach Neustart aktiv, die IP kann sich dann ändern.'))cli('eth.dhcp')})])}
+ line('Gerät','Funk- und Netzwerkänderungen werden teils erst nach einem Neustart aktiv.',[act('Neustart',function(){if(confirm('Gerät jetzt neu starten?'))cli('reboot',true).then(function(){msg('Neustart läuft, Seite in ca. 30 s neu laden.')}).catch(function(){msg('Neustart läuft, Seite in ca. 30 s neu laden.')})})]);
+ loaders.reduce(function(p,f){return p.then(f)},Promise.resolve()).catch(function(e){msg('Fehler beim Lesen der Einstellungen: '+e.message,true)})}
+// ---- console ----
+$('cf').onsubmit=function(e){e.preventDefault();var c=$('cin').value.trim();if(!c)return;var o=$('cout');o.textContent+='> '+c+'\n';
+ cli(c,true).then(function(t){o.textContent+=t+(t.slice(-1)=='\n'?'':'\n');o.scrollTop=o.scrollHeight}).catch(function(e){o.textContent+='Fehler: '+e.message+'\n'});$('cin').value=''};
+$('lo').onclick=function(){fetch('/logout',{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf}}).then(function(){location.href='/'})};
+show('Status');loadStatus()})();
+)JS" "</script>";
 
 static void web_app_page(EthernetClient& c, WebSession* s) {
   web_head(c, 200, "OK", "text/html; charset=utf-8");
@@ -94,13 +172,33 @@ static void web_app_page(EthernetClient& c, WebSession* s) {
           "<link rel=icon href='data:,'>");
   web_printf(c, "<meta name=csrf content='%s'><title>%s</title>", s->csrf, name);
   web_print(c, WEB_STYLE);
-  web_printf(c, "</head><body><header><h1>%s</h1><button id=lo>Abmelden</button></header><main>", name);
-  web_print(c, "<section><h2>Status</h2><table id=st><tbody><tr><td>Lade&hellip;</td></tr></tbody></table><p class=muted id=upd></p></section>"
-          "<section><h2>Export der Posts</h2><a class=b href='/export?f=csv'>CSV</a><a class=b href='/export?f=json'>JSON</a>"
-          "<a class=b href='/export?f=txt'>Text</a></section>"
+  web_printf(c, "</head><body><header><h1>%s</h1><button id=lo>Abmelden</button></header><nav id=nav></nav><p id=msg></p><main>", name);
+  web_print(c, "<section id=t_Status><h2>Status</h2><table id=st><tbody><tr><td>Lade&hellip;</td></tr></tbody></table><p class=muted id=upd></p></section>"
+          "<section id=t_Posts><h2>Posts</h2><form id=pf class=row><input id=ptext maxlength=140 placeholder='Nachricht des Servers an alle'><button>Senden</button></form>"
+          "<p><a class='b sm' href='/export?f=csv'>Export CSV</a><a class='b sm' href='/export?f=json'>JSON</a><a class='b sm' href='/export?f=txt'>Text</a></p><div id=pl></div></section>"
+          "<section id=t_Mitglieder><h2>Mitglieder</h2><table><tbody id=ml></tbody></table>"
+          "<form id=mf class=row><input id=mkey placeholder='Public Key (64 Hex-Zeichen)'><select id=mrole style='width:auto'>"
+          "<option value=2>lesen/schreiben</option><option value=1>nur lesen</option><option value=3>Admin</option></select><button>Hinzuf&uuml;gen</button></form></section>"
+          "<section id=t_Einstellungen><h2>Einstellungen</h2><table><tbody id=sl></tbody></table></section>"
+          "<section id=t_Konsole><h2>Konsole</h2><pre id=cout></pre><form id=cf class=row><input id=cin placeholder='Befehl, z. B. get radio' autocomplete=off><button>Ausf&uuml;hren</button></form>"
+          "<p class=muted>Wie Telnet. prv.key ist gesperrt.</p></section>"
           "<p class=muted>Sitzung endet nach 10 Minuten ohne Aktion. HTTP ohne Verschl&uuml;sselung, nur im Heimnetz verwenden.</p></main>");
   web_print(c, WEB_APP_JS);
   web_print(c, "</body></html>");
+}
+
+// runs one CLI line exactly like the telnet CLI does; multi-line output and the reply go to 'c'
+static void web_run_cli(EthernetClient& c, char* cmd) {
+  char reply[160];
+  reply[0] = 0;
+  if (strstr(cmd, "prv.key") != NULL) {
+    strcpy(reply, "ERR - private key only via USB serial");
+  } else if (!ethernet_handle_command(cmd, reply)) {
+    the_mesh.setCliOutput(&c);
+    the_mesh.handleCommand(0, cmd, reply);
+    the_mesh.setCliOutput(NULL);
+  }
+  if (reply[0]) web_printf(c, "  -> %s\r\n", reply);
 }
 
 static void web_handle(WebRequest& r, EthernetClient& c) {
@@ -172,6 +270,27 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
     web_printf(c, ",\"eth\":{\"mode\":\"%s\",\"ip\":\"%u.%u.%u.%u\",\"gw\":\"%u.%u.%u.%u\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"ntp\":\"%s\"}}",
              ethernet_cfg.mode == ETH_MODE_STATIC ? "statisch" : "DHCP", ip[0], ip[1], ip[2], ip[3], g[0], g[1], g[2], g[3],
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ntp_e);
+    return;
+  }
+  if (is_get && strcmp(r.path, "/api/posts") == 0) {
+    web_head(c, 200, "OK", "application/json");
+    the_mesh.exportPostsTo(c, 'j');
+    return;
+  }
+  if (is_get && strcmp(r.path, "/api/members") == 0) {
+    web_head(c, 200, "OK", "application/json");
+    the_mesh.writeMembersJson(c);
+    return;
+  }
+  if (is_post && strcmp(r.path, "/api/cli") == 0) {
+    if (!webCsrfOk(s, r.csrf)) { web_head(c, 403, "Forbidden", "text/plain; charset=utf-8"); web_print(c, "  -> ERR - invalid CSRF token\r\n"); return; }
+    char cmd[MAX_POST_TEXT_LEN + 1];
+    if (!webFormGet(r.body, "cmd", cmd, sizeof(cmd)) || cmd[0] == 0) {
+      web_head(c, 400, "Bad Request", "text/plain; charset=utf-8"); web_print(c, "  -> ERR - empty or too long command\r\n"); return;
+    }
+    web_head(c, 200, "OK", "text/plain; charset=utf-8");
+    web_run_cli(c, cmd);
+    memset(cmd, 0, sizeof(cmd));   // may contain a password
     return;
   }
   if (is_get && strcmp(r.path, "/export") == 0) {

@@ -8,9 +8,9 @@
 #include <stdio.h>
 
 #ifndef WEB_REQ_MAX
-  #define WEB_REQ_MAX      1536    // request line + headers + body
+  #define WEB_REQ_MAX      2560    // request line + headers + body
 #endif
-#define WEB_BODY_MAX       256
+#define WEB_BODY_MAX       1024
 #define WEB_TOKEN_HEX      32      // 16 random bytes as hex
 
 enum WebReqState : uint8_t { WEB_REQ_MORE = 0, WEB_REQ_DONE, WEB_REQ_BAD, WEB_REQ_TOO_BIG };
