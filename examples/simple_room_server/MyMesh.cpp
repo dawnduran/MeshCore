@@ -978,6 +978,7 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
     MemberRecord* member = _members.find(sender.pub_key);
     if (member && (member->flags & MF_BLOCKED)) {
       MESH_DEBUG_PRINTLN("Login refused: member blocked");
+      noteLogin(packet, sender.pub_key, LOGIN_BLOCKED);
       return;   // same as a wrong password: no response
     }
 #endif
@@ -1014,15 +1015,17 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
           perm = PERM_ACL_GUEST;
         } else {
           MESH_DEBUG_PRINTLN("Incorrect room password");
+          noteLogin(packet, sender.pub_key, LOGIN_BAD_PW);
           return; // no response. Client will timeout
         }
       }
 
       client = acl.putClient(sender, 0);  // add to known clients (if not already known)
-      if (client == NULL) return;
+      if (client == NULL) { noteLogin(packet, sender.pub_key, LOGIN_FULL); return; }
 
       if (sender_timestamp <= client->last_timestamp) {
         MESH_DEBUG_PRINTLN("possible replay attack!");
+        noteLogin(packet, sender.pub_key, LOGIN_REPLAY);
         return;
       }
 
@@ -1055,6 +1058,7 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 #if ROOM_MEMBERS_ACTIVE
     touchMember(sender.pub_key, false);
 #endif
+    noteLogin(packet, sender.pub_key, LOGIN_OK);
 
     if (packet->isRouteFlood()) {
       client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
@@ -1396,6 +1400,8 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 #endif
   last_millis = 0;
   uptime_millis = 0;
+  memset(_login_log, 0, sizeof(_login_log));
+  _login_log_idx = 0;
   next_local_advert = next_flood_advert = 0;
   dirty_contacts_expiry = 0;
   _logging = false;
@@ -1857,6 +1863,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
   } else if (handleBattCommand(command, reply)) {
     // custom.3: room.batt
 #endif
+  } else if (handleLoginLogCommand(command, reply)) {
+    // custom.6c: room.logins
 #if ROOM_REPEATER_ACTIVE
   } else if (handleRepeatCommand(command, reply)) {
     // custom.3: set repeat on|off, room.repeat
@@ -2450,6 +2458,38 @@ bool MyMesh::checkConfirm(uint8_t action, const char* arg, const char* warn, con
 }
 #endif
 
+// custom.6c: the last logins (also refused ones), to tell radio problems from password/role problems
+void MyMesh::noteLogin(const mesh::Packet* pkt, const uint8_t* pub_key, uint8_t result) {
+  LoginNote& n = _login_log[_login_log_idx];
+  _login_log_idx = (_login_log_idx + 1) % LOGIN_LOG_SIZE;
+  memcpy(n.prefix, pub_key, 3);
+  n.when = getRTCClock()->getCurrentTime();
+  n.result = result;
+  n.flood = pkt->isRouteFlood();
+  n.hops = pkt->isRouteFlood() ? pkt->getPathHashCount() : 0;
+  n.snr_x4 = (int8_t)(pkt->getSNR() * 4);
+}
+
+bool MyMesh::handleLoginLogCommand(char* command, char* reply) {
+  if (strcmp(command, "room.logins") != 0) return false;
+  static const char* names[] = { "ok", "falsches-pw", "gesperrt", "replay", "acl-voll" };
+  uint32_t now = getRTCClock()->getCurrentTime();
+  int len = 0, shown = 0;
+  reply[0] = 0;
+  for (int k = 1; k <= LOGIN_LOG_SIZE; k++) {
+    LoginNote& n = _login_log[(_login_log_idx + LOGIN_LOG_SIZE - k) % LOGIN_LOG_SIZE];
+    if (n.when == 0) break;
+    uint32_t mins = now >= n.when ? (now - n.when) / 60 : 0;
+    int w = snprintf(&reply[len], MAX_POST_TEXT_LEN - len, "%s%02X%02X%02X %lum %s %s%u snr%d",
+      shown ? "\n" : "", n.prefix[0], n.prefix[1], n.prefix[2], (unsigned long)mins,
+      n.result < 5 ? names[n.result] : "?", n.flood ? "F" : "D", n.hops, n.snr_x4 / 4);
+    if (w <= 0 || len + w >= MAX_POST_TEXT_LEN) break;
+    len += w; shown++;
+  }
+  if (shown == 0) strcpy(reply, "-keine Logins seit Start-");
+  return true;
+}
+
 #if ROOM_MEMBERS_ACTIVE
 /* ---------------- custom.2: participants, own passwords, export ---------------- */
 
@@ -2482,6 +2522,7 @@ bool MyMesh::isBlockedKey(const uint8_t* pub_key) {
   MemberRecord* m = _members.find(pub_key);
   return m && (m->flags & MF_BLOCKED);
 }
+
 
 void MyMesh::touchMember(const uint8_t* pub_key, bool posted) {
   uint32_t now = getRTCClock()->getCurrentTime();

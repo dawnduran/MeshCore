@@ -169,6 +169,14 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool checkConfirm(uint8_t action, const char* arg, const char* warn, const char* cmdline, char* reply);
 #endif
   Print* _cli_out;   // sink for multi-line CLI output (USB or Ethernet), NULL for LoRa admin CLI
+  // custom.6c: last logins incl. refused ones (room.logins)
+  enum { LOGIN_OK = 0, LOGIN_BAD_PW, LOGIN_BLOCKED, LOGIN_REPLAY, LOGIN_FULL };
+  #define LOGIN_LOG_SIZE 8
+  struct LoginNote { uint8_t prefix[3]; uint8_t result; uint32_t when; bool flood; uint8_t hops; int8_t snr_x4; };
+  LoginNote _login_log[LOGIN_LOG_SIZE];
+  uint8_t _login_log_idx;
+  void noteLogin(const mesh::Packet* pkt, const uint8_t* pub_key, uint8_t result);
+  bool handleLoginLogCommand(char* command, char* reply);
 #if ROOM_MEMBERS_ACTIVE
   // custom.2: participant register
   MemberStore _members;
