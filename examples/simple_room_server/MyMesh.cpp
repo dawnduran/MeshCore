@@ -1767,13 +1767,62 @@ bool MyMesh::handleMemberChatCommand(ClientInfo* client, const char* text) {
   bool is_name = clen == 4 && strncasecmp(cmd, "name", 4) == 0;
   bool is_pw = clen == 6 && strncasecmp(cmd, "passwd", 6) == 0;
   bool is_who = clen == 6 && strncasecmp(cmd, "whoami", 6) == 0;
-  if (!(is_help || is_name || is_pw || is_who)) return false;
+
+  // admin: '/resetpass <Name> [neues]'  or  '/<Name> resetpass [neues]'
+  char target[MEMBER_ALIAS_SIZE + 8];
+  const char* newpw = NULL;
+  bool is_reset = false;
+  if (clen == 9 && strncasecmp(cmd, "resetpass", 9) == 0) {
+    int tl = 0;
+    while (arg[tl] && arg[tl] != ' ' && tl < (int)sizeof(target) - 1) { target[tl] = arg[tl]; tl++; }
+    target[tl] = 0;
+    newpw = arg + tl;
+    is_reset = true;
+  } else if (!(is_help || is_name || is_pw || is_who) && strncasecmp(arg, "resetpass", 9) == 0
+             && (arg[9] == 0 || arg[9] == ' ') && clen > 0 && clen < (int)sizeof(target)) {
+    memcpy(target, cmd, clen);
+    target[clen] = 0;
+    newpw = arg + 9;
+    is_reset = true;
+  }
+  if (newpw) while (*newpw == ' ') newpw++;
+  if (!(is_help || is_name || is_pw || is_who || is_reset)) return false;
 
   uint32_t now = getRTCClock()->getCurrentTime();
   MemberRecord* m = _members.getOrCreate(client->id.pub_key, now);
 
   if (is_help) {
-    StrHelper::strncpy(reply, "Befehle: /name <Name> = Anzeigename | /passwd <neu> = eigenes Passwort (max 15) | /whoami = deine Daten | /help", sizeof(reply));
+    if (client->isAdmin()) {
+      StrHelper::strncpy(reply, "Befehle: /name <Name> | /passwd <neu> | /whoami | /help | Admin: /resetpass <Name> [neu] (oder /<Name> resetpass)", sizeof(reply));
+    } else {
+      StrHelper::strncpy(reply, "Befehle: /name <Name> = Anzeigename | /passwd <neu> = eigenes Passwort (max 15) | /whoami = deine Daten | /help", sizeof(reply));
+    }
+  } else if (is_reset) {
+    bool ambiguous = false;
+    MemberRecord* t = target[0] ? _members.resolve(target, &ambiguous) : NULL;
+    if (!client->isAdmin()) {
+      StrHelper::strncpy(reply, "Nur fuer Admins.", sizeof(reply));
+    } else if (t == NULL) {
+      snprintf(reply, sizeof(reply), ambiguous ? "'%s' ist nicht eindeutig, bitte Schluessel-Anfang (8 Hex) angeben."
+                                               : "Teilnehmer '%s' nicht gefunden.", target);
+    } else if (strlen(newpw) > 15) {
+      StrHelper::strncpy(reply, "Neues Passwort zu lang: max 15 Zeichen. Nichts geaendert.", sizeof(reply));
+    } else {
+      const char* tn = t->alias[0] ? t->alias : (t->device_name[0] ? t->device_name : target);
+      if (*newpw) {
+        uint8_t salt[8];
+        getRNG()->random(salt, sizeof(salt));
+        MemberStore::setPassword(t, newpw, salt);
+        t->flags |= MF_NO_SHARED | MF_EXPLICIT;
+        if ((t->role & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) t->role = PERM_ACL_READ_WRITE;
+        applyMemberAccess(t);
+        snprintf(reply, sizeof(reply), "Passwort von %s neu gesetzt (Raum-Passwort gilt fuer %s nicht).", tn, tn);
+      } else {
+        MemberStore::setPassword(t, NULL, NULL);   // removes own password, room password works again
+        snprintf(reply, sizeof(reply), "Passwort von %s zurueckgesetzt: Anmeldung wieder mit Raum-Passwort, dann /passwd.", tn);
+      }
+      _members.save();
+    }
   } else if (m == NULL) {
     StrHelper::strncpy(reply, "Teilnehmerliste ist voll, bitte Admin fragen.", sizeof(reply));
   } else if (is_name) {
