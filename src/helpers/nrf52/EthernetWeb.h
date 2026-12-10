@@ -50,6 +50,19 @@ static void web_random(uint8_t* out, size_t n) {
   NRF_RNG->TASKS_STOP = 1;
 }
 
+// EthernetClient::write() hands at most one socket buffer (W5100S: 2 KB) to the chip but reports
+// the full length as written, so anything longer is silently truncated. Send in chunks instead.
+static size_t web_write_all(Print& c, const uint8_t* data, size_t len) {
+  size_t done = 0;
+  while (done < len) {
+    size_t n = len - done > 1024 ? 1024 : len - done;
+    if (c.write(data + done, n) != n) break;
+    done += n;
+  }
+  return done;
+}
+static size_t web_print(Print& c, const char* s) { return web_write_all(c, (const uint8_t*)s, strlen(s)); }
+
 // Adafruit core's Print::printf has a 256-byte buffer and writes the *untruncated* length
 // (reads past the buffer for longer output). Use this instead for anything that can be long.
 static size_t web_printf(Print& c, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -61,7 +74,7 @@ static size_t web_printf(Print& c, const char* fmt, ...) {
   va_end(ap);
   if (n <= 0) return 0;
   if (n >= (int)sizeof(buf)) n = sizeof(buf) - 1;
-  return c.write((const uint8_t*)buf, n);
+  return web_write_all(c, (const uint8_t*)buf, n);
 }
 
 static void web_send_simple(EthernetClient& c, int code, const char* text) {

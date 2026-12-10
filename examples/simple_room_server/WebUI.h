@@ -17,14 +17,14 @@ static void web_head(EthernetClient& c, int code, const char* status, const char
   web_printf(c, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
            "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: %s\r\nConnection: close\r\n",
            code, status, ctype, WEB_CSP);
-  if (extra) c.print(extra);
-  c.print("\r\n");
+  if (extra) web_print(c, extra);
+  web_print(c, "\r\n");
 }
 
 static void web_redirect(EthernetClient& c, const char* extra = NULL) {
-  c.print("HTTP/1.1 303 See Other\r\nLocation: /\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n");
-  if (extra) c.print(extra);
-  c.print("\r\n");
+  web_print(c, "HTTP/1.1 303 See Other\r\nLocation: /\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n");
+  if (extra) web_print(c, extra);
+  web_print(c, "\r\n");
 }
 
 static const char WEB_STYLE[] =
@@ -41,9 +41,9 @@ static void web_login_page(EthernetClient& c, const char* msg) {
   web_head(c, 200, "OK", "text/html; charset=utf-8");
   char name[100];
   webEscape(name, sizeof(name), the_mesh.getNodeName(), 'h');
-  c.print("<!doctype html><html lang=de><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+  web_print(c, "<!doctype html><html lang=de><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
           "<link rel=icon href='data:,'><title>Anmelden</title>");
-  c.print(WEB_STYLE);
+  web_print(c, WEB_STYLE);
   web_printf(c, "</head><body><header><h1>%s</h1></header><main><section style='max-width:360px;margin:40px auto'>"
            "<h2>Admin-Anmeldung</h2><form method=post action=/login>"
            "<p><input type=password name=pw maxlength=15 autofocus autocomplete=current-password placeholder=Admin-Passwort></p>"
@@ -53,7 +53,7 @@ static void web_login_page(EthernetClient& c, const char* msg) {
     webEscape(m, sizeof(m), msg, 'h');
     web_printf(c, "<p class=err>%s</p>", m);
   }
-  c.print("<p class=muted>Verbindung ohne Verschl&uuml;sselung (HTTP). Nur im Heimnetz verwenden.</p></section></main></body></html>");
+  web_print(c, "<p class=muted>Verbindung ohne Verschl&uuml;sselung (HTTP). Nur im Heimnetz verwenden.</p></section></main></body></html>");
 }
 
 static const char WEB_APP_JS[] =
@@ -76,26 +76,31 @@ static const char WEB_APP_JS[] =
   "row(tb,'Uhrkorrektur','Admin-Login +'+j.clock_admin_fwd+' s, NTP '+j.clock_ntp_delta+' s');"
   "if(j.eth){row(tb,'Ethernet',j.eth.mode+' '+j.eth.ip+', Gateway '+j.eth.gw+', MAC '+j.eth.mac);row(tb,'NTP',j.eth.ntp)}"
   "t.appendChild(tb);document.getElementById('upd').textContent='Stand: '+new Date().toLocaleTimeString('de-DE')}"
+  "var tm=null;function later(ms){if(tm)clearTimeout(tm);tm=setTimeout(load,ms)}"
+  "function fail(m){document.getElementById('upd').textContent='Fehler beim Laden: '+m+' \u2013 neuer Versuch in 5 s';later(5000)}"
   "function load(){fetch('/api/status',{credentials:'same-origin',headers:{'X-Poll':'1'}}).then(function(r){"
-  "if(r.status==401){location.href='/';throw 0}return r.json()}).then(function(x){var j=x.room;j.eth=x.eth;show(j)}).catch(function(){})}"
+  "if(r.status==401){document.getElementById('upd').textContent='Sitzung abgelaufen, bitte neu anmelden.';setTimeout(function(){location.href='/'},2000);return null}"
+  "if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(t){if(t===null)return;var x;"
+  "try{x=JSON.parse(t)}catch(e){throw new Error('ung\u00fcltige Daten ('+t.length+' Zeichen): '+t.slice(0,80))}"
+  "var j=x.room;j.eth=x.eth;show(j);later(15000)}).catch(function(e){fail(e&&e.message?e.message:String(e))})}"
   "document.getElementById('lo').onclick=function(){fetch('/logout',{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf}})"
-  ".then(function(){location.href='/'})};load();setInterval(load,15000)})()</script>";
+  ".then(function(){location.href='/'})};load()})()</script>";
 
 static void web_app_page(EthernetClient& c, WebSession* s) {
   web_head(c, 200, "OK", "text/html; charset=utf-8");
   char name[100];
   webEscape(name, sizeof(name), the_mesh.getNodeName(), 'h');
-  c.print("<!doctype html><html lang=de><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+  web_print(c, "<!doctype html><html lang=de><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
           "<link rel=icon href='data:,'>");
   web_printf(c, "<meta name=csrf content='%s'><title>%s</title>", s->csrf, name);
-  c.print(WEB_STYLE);
+  web_print(c, WEB_STYLE);
   web_printf(c, "</head><body><header><h1>%s</h1><button id=lo>Abmelden</button></header><main>", name);
-  c.print("<section><h2>Status</h2><table id=st><tbody><tr><td>Lade&hellip;</td></tr></tbody></table><p class=muted id=upd></p></section>"
+  web_print(c, "<section><h2>Status</h2><table id=st><tbody><tr><td>Lade&hellip;</td></tr></tbody></table><p class=muted id=upd></p></section>"
           "<section><h2>Export der Posts</h2><a class=b href='/export?f=csv'>CSV</a><a class=b href='/export?f=json'>JSON</a>"
           "<a class=b href='/export?f=txt'>Text</a></section>"
           "<p class=muted>Sitzung endet nach 10 Minuten ohne Aktion. HTTP ohne Verschl&uuml;sselung, nur im Heimnetz verwenden.</p></main>");
-  c.print(WEB_APP_JS);
-  c.print("</body></html>");
+  web_print(c, WEB_APP_JS);
+  web_print(c, "</body></html>");
 }
 
 static void web_handle(WebRequest& r, EthernetClient& c) {
@@ -142,16 +147,16 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
   if (!s) {
     if (strncmp(r.path, "/api/", 5) == 0 || strcmp(r.path, "/export") == 0) {
       web_head(c, 401, "Unauthorized", "application/json");
-      c.print("{\"error\":\"login required\"}");
+      web_print(c, "{\"error\":\"login required\"}");
     } else {
       web_head(c, 404, "Not Found", "text/plain; charset=utf-8");
-      c.print("404 Not Found\r\n");
+      web_print(c, "404 Not Found\r\n");
     }
     return;
   }
   if (is_get && strcmp(r.path, "/api/status") == 0) {
     web_head(c, 200, "OK", "application/json");
-    c.print("{\"room\":");
+    web_print(c, "{\"room\":");
     the_mesh.writeStatusJson(c);
     // Ethernet / NTP part
     uint8_t mac[6];
@@ -179,7 +184,7 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
       else if (strcmp(f, "json") == 0) { fmt = 'j'; ext = "json"; ctype = "application/json"; }
       else if (strcmp(f, "txt") == 0) { fmt = 't'; ext = "txt"; ctype = "text/plain; charset=utf-8"; }
     }
-    if (!fmt) { web_head(c, 400, "Bad Request", "text/plain; charset=utf-8"); c.print("format: csv, json or txt\r\n"); return; }
+    if (!fmt) { web_head(c, 400, "Bad Request", "text/plain; charset=utf-8"); web_print(c, "format: csv, json or txt\r\n"); return; }
     char disp[96];
     snprintf(disp, sizeof(disp), "Content-Disposition: attachment; filename=\"room-posts.%s\"\r\n", ext);
     web_head(c, 200, "OK", ctype, disp);
@@ -187,7 +192,7 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
     return;
   }
   web_head(c, 404, "Not Found", "text/plain; charset=utf-8");
-  c.print("404 Not Found\r\n");
+  web_print(c, "404 Not Found\r\n");
 }
 
 static void web_ui_begin() {
