@@ -813,6 +813,26 @@ void MyMesh::begin(FILESYSTEM *fs) {
         added = true;
       }
     }
+    // also everyone who wrote one of the stored posts (e.g. room-password users from before custom.2);
+    // only fills free slots, never evicts anybody
+    for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) {
+      PostInfo& p = posts[k];
+      if (p.post_timestamp == 0 || p.author.matches(self_id)) continue;
+      MemberRecord* m = _members.find(p.author.pub_key);
+      if (m == NULL) {
+        if (_members.count() >= MAX_MEMBERS) continue;
+        m = _members.getOrCreate(p.author.pub_key, 0);   // first_seen unknown
+        if (m == NULL) continue;
+        m->flags |= 0x80;   // temp marker: created by this import (cleared below)
+        added = true;
+      }
+      if (m->flags & 0x80) {
+        m->post_count++;
+        if (p.post_timestamp > m->last_post_ts) m->last_post_ts = p.post_timestamp;
+        if (p.post_timestamp > m->last_activity) m->last_activity = p.post_timestamp;
+      }
+    }
+    for (int i = 0; i < _members.count(); i++) _members.byIdx(i)->flags &= ~0x80;
     if (added) _members.save();
   }
 #endif
