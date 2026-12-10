@@ -31,6 +31,30 @@ static EthernetServer ethernet_server(ETHERNET_TCP_PORT);
 static EthernetClient ethernet_client;
 static volatile bool ethernet_running = false;
 
+#ifdef ETHERNET_CLI_LOGIN
+// custom.2: login for the (unencrypted) telnet CLI, with rate limiting and idle timeout.
+// USB serial stays open (physical access = recovery path).
+#ifndef ETHERNET_IDLE_TIMEOUT_MS
+  #define ETHERNET_IDLE_TIMEOUT_MS   (10UL * 60UL * 1000UL)
+#endif
+#define ETHERNET_LOCK_MIN_MS   30000UL
+#define ETHERNET_LOCK_MAX_MS   (15UL * 60UL * 1000UL)
+#define ETHERNET_MAX_FAILS     3
+
+typedef bool (*EthernetPasswordCheck)(const char* pw);
+static EthernetPasswordCheck ethernet_pw_check = NULL;
+static bool ethernet_authed = false;
+static bool ethernet_close_pending = false;
+static uint8_t ethernet_fail_count = 0;
+static unsigned long ethernet_lock_until = 0;
+static unsigned long ethernet_lock_ms = ETHERNET_LOCK_MIN_MS;
+static unsigned long ethernet_last_activity = 0;
+
+static bool ethernet_is_locked() {
+  return ethernet_lock_until != 0 && (long)(millis() - ethernet_lock_until) < 0;
+}
+#endif
+
 // FreeRTOS task: handles hw init, DHCP, and retries in the background
 static void ethernet_task(void* param) {
   (void)param;
@@ -105,11 +129,24 @@ static bool ethernet_handle_command(const char* command, char* reply) {
 static void ethernet_check_client() {
   auto newClient = ethernet_server.accept();
   if (newClient) {
+#ifdef ETHERNET_CLI_LOGIN
+    if (ethernet_is_locked()) {
+      newClient.println("ERR - too many failed logins, try again later");
+      newClient.stop();
+      return;
+    }
+#endif
     if (ethernet_client) ethernet_client.stop();
     ethernet_client = newClient;
     IPAddress ip = ethernet_client.remoteIP();
     Serial.printf("ETH: Client connected from %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
     ethernet_client.println(ETHERNET_CLI_BANNER);
+#ifdef ETHERNET_CLI_LOGIN
+    ethernet_authed = false;
+    ethernet_fail_count = 0;
+    ethernet_last_activity = millis();
+    ethernet_client.println("Login required: login <admin password>");
+#endif
   }
 }
 
@@ -117,6 +154,14 @@ static void ethernet_check_client() {
 static void ethernet_loop_maintain() {
   if (ethernet_running) {
     ethernet_check_client();
+#ifdef ETHERNET_CLI_LOGIN
+    if (ethernet_client && ethernet_client.connected()
+        && (millis() - ethernet_last_activity) > ETHERNET_IDLE_TIMEOUT_MS) {
+      ethernet_client.println("Session timed out");
+      ethernet_client.stop();
+      ethernet_authed = false;
+    }
+#endif
     Ethernet.maintain();
   }
 }
@@ -152,6 +197,59 @@ static void ethernet_send_reply(const char* reply) {
   if (reply[0]) {
     ethernet_client.print("  -> "); ethernet_client.println(reply);
   }
+#ifdef ETHERNET_CLI_LOGIN
+  if (ethernet_close_pending) {
+    ethernet_close_pending = false;
+    ethernet_client.stop();
+    ethernet_authed = false;
+  }
+#endif
 }
+
+#ifdef ETHERNET_CLI_LOGIN
+// Call for every complete Ethernet command line BEFORE any other handler.
+// Returns true if the line was consumed here (login/logout/blocked), with 'reply' filled in.
+static bool ethernet_gate_command(const char* command, char* reply) {
+  ethernet_last_activity = millis();
+  if (!ethernet_authed) {
+    if (strncmp(command, "login ", 6) == 0) {
+      if (ethernet_pw_check && ethernet_pw_check(&command[6])) {
+        ethernet_authed = true;
+        ethernet_fail_count = 0;
+        ethernet_lock_ms = ETHERNET_LOCK_MIN_MS;
+        strcpy(reply, "OK - logged in");
+        Serial.println("ETH: login OK");
+      } else {
+        ethernet_fail_count++;
+        Serial.println("ETH: login FAILED");
+        if (ethernet_fail_count >= ETHERNET_MAX_FAILS) {
+          ethernet_fail_count = 0;
+          ethernet_lock_until = millis() + ethernet_lock_ms;
+          if (ethernet_lock_until == 0) ethernet_lock_until = 1;
+          sprintf(reply, "ERR - login failed, locked for %lu s", ethernet_lock_ms / 1000);
+          ethernet_lock_ms = ethernet_lock_ms * 2 > ETHERNET_LOCK_MAX_MS ? ETHERNET_LOCK_MAX_MS : ethernet_lock_ms * 2;
+          ethernet_close_pending = true;
+        } else {
+          strcpy(reply, "ERR - login failed");
+        }
+      }
+    } else {
+      strcpy(reply, "ERR - login required: login <admin password>");
+    }
+    return true;
+  }
+  if (strcmp(command, "logout") == 0) {
+    strcpy(reply, "OK - logged out");
+    ethernet_close_pending = true;
+    return true;
+  }
+  // the private key never leaves the device over the network
+  if (strstr(command, "prv.key") != NULL) {
+    strcpy(reply, "ERR - private key only via USB serial");
+    return true;
+  }
+  return false;
+}
+#endif
 
 #endif // ETHERNET_ENABLED

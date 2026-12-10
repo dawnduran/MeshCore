@@ -340,6 +340,13 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 
     data[len] = 0;                                        // ensure null terminator
 
+#if ROOM_MEMBERS_ACTIVE
+    MemberRecord* member = _members.find(sender.pub_key);
+    if (member && (member->flags & MF_BLOCKED)) {
+      MESH_DEBUG_PRINTLN("Login refused: member blocked");
+      return;   // same as a wrong password: no response
+    }
+#endif
     ClientInfo* client = NULL;
     if (data[8] == 0) {   // blank password, just check if sender is in ACL
       client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
@@ -353,9 +360,22 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
       uint8_t perm;
       if (strcmp((char *)&data[8], _prefs.password) == 0) { // check for valid admin password
         perm = PERM_ACL_ADMIN;
+#if ROOM_MEMBERS_ACTIVE
+      } else if (member && MemberStore::checkPassword(member, (const char *)&data[8])) {   // member's own password
+        perm = member->role & PERM_ACL_ROLE_MASK;
+#endif
       } else {
-        if (strcmp((char *)&data[8], _prefs.guest_password) == 0) {   // check the room/public password
+        if (strcmp((char *)&data[8], _prefs.guest_password) == 0
+#if ROOM_MEMBERS_ACTIVE
+            && !(member && (member->flags & MF_NO_SHARED))   // own password required for this member
+#endif
+            ) {   // check the room/public password
           perm = PERM_ACL_READ_WRITE;
+#if ROOM_MEMBERS_ACTIVE
+          if (member && (member->flags & MF_EXPLICIT)) {
+            perm = member->role & PERM_ACL_ROLE_MASK;   // admin-set role is authoritative (no upgrade)
+          }
+#endif
         } else if (_prefs.allow_read_only) {
           perm = PERM_ACL_GUEST;
         } else {
@@ -385,6 +405,9 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
     }
     client->last_activity = getRTCClock()->getCurrentTime();
+#if ROOM_MEMBERS_ACTIVE
+    touchMember(sender.pub_key, false);
+#endif
 
     if (packet->isRouteFlood()) {
       client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
@@ -494,12 +517,20 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
           send_ack = false; // and no ACK...  user shoudn't be sending these
         }
       } else { // TXT_TYPE_PLAIN
-        if ((client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) {
+        if ((client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST
+            || (client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_READ_ONLY   // custom: read-only may not post
+#if ROOM_MEMBERS_ACTIVE
+            || isBlockedKey(client->id.pub_key)
+#endif
+            ) {
           temp[5] = 0;      // no reply
           send_ack = false; // no ACK
         } else {
           if (!is_retry) {
             addPost(client, (const char *)&data[5]);
+#if ROOM_MEMBERS_ACTIVE
+            touchMember(client->id.pub_key, true);
+#endif
           }
           temp[5] = 0; // no reply (ACK is enough)
           send_ack = true;
@@ -707,6 +738,11 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   next_push = 0;
   memset(posts, 0, sizeof(posts));
   _num_posted = _num_post_pushes = 0;
+  _cli_out = NULL;
+#if ROOM_MEMBERS_ACTIVE
+  s_self = this;
+  _next_member_save = 0;
+#endif
 #if ROOM_PERSIST_ACTIVE
   _next_seq = _persisted_seq = 0;
   _next_clock_save = 0;
@@ -730,6 +766,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
 #if ROOM_PERSIST_ACTIVE
   _post_store.begin();
   restorePosts();
+#endif
+#if ROOM_MEMBERS_ACTIVE
+  _members.load(&_post_store);
 #endif
 
   // establish default-scope
@@ -984,6 +1023,16 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       if (mesh::Utils::fromHex(pubkey, hex_len / 2, hex)) {
         uint8_t perms = atoi(sp);
         if (acl.applyPermissions(self_id, pubkey, hex_len / 2, perms)) {
+#if ROOM_MEMBERS_ACTIVE
+          if (hex_len / 2 == PUB_KEY_SIZE) {   // keep the register in step, so the role survives a reboot
+            MemberRecord* m = _members.getOrCreate(pubkey, getRTCClock()->getCurrentTime());
+            if (m) {
+              m->role = perms & PERM_ACL_ROLE_MASK;
+              if (m->role) m->flags |= MF_EXPLICIT; else m->flags &= ~MF_EXPLICIT;
+              _members.save();
+            }
+          }
+#endif
           dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // trigger acl.save()
           strcpy(reply, "OK");
         } else {
@@ -1004,6 +1053,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       Serial.printf("\n");
     }
     reply[0] = 0;
+#if ROOM_MEMBERS_ACTIVE
+  } else if (handleMemberCommand(command, reply)) {
+    // custom.2 commands (member.* / export / room.clock.reset)
+#endif
 #if ROOM_PERSIST_ACTIVE
   } else if (handleStoreCommand(command, reply)) {
     // custom.1 store commands (room.store / room.show / room.dump / room.clear / room.format)
@@ -1025,6 +1078,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 }
 
 bool MyMesh::saveFilter(ClientInfo* client) {
+#if ROOM_MEMBERS_ACTIVE
+  // custom: also persist participants an admin explicitly authorised (setperm / member.*)
+  if (s_self && s_self->isExplicitMember(client)) return true;
+#endif
   return client->isAdmin();    // only save Admins
 }
 
@@ -1102,6 +1159,12 @@ void MyMesh::loop() {
 
 #if ROOM_PERSIST_ACTIVE
   persistPendingPosts();
+#endif
+#if ROOM_MEMBERS_ACTIVE
+  if (_members.isDirty() && _members.hasStorage() && millisHasNowPassed(_next_member_save)) {
+    _members.save();   // statistics are written at most every 15 minutes
+    _next_member_save = futureMillis(15UL * 60UL * 1000UL);
+  }
 #endif
 
   // is pending dirty contacts write needed?
@@ -1207,7 +1270,9 @@ bool MyMesh::handleStoreCommand(char* command, char* reply) {
     sprintf(reply, "ERR: only %d posts", found);
     return true;
   }
-  if (strcmp(command, "room.dump") == 0) {   // output goes to USB serial only
+  if (strcmp(command, "room.dump") == 0) {   // output goes to the CLI sink (USB or Ethernet)
+    if (_cli_out == NULL) { strcpy(reply, "ERR: only via USB or Ethernet CLI"); return true; }
+    Print& Serial = *_cli_out;   // shadow: print to the requesting CLI
     int idx = next_post_idx, count = 0;
     for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) {
       PostInfo& p = posts[idx];
@@ -1215,13 +1280,13 @@ bool MyMesh::handleStoreCommand(char* command, char* reply) {
         DateTime dt(p.post_timestamp);
         Serial.printf("%u;%04d-%02d-%02d %02d:%02d:%02d;", p.post_timestamp, dt.year(), dt.month(), dt.day(),
                       dt.hour(), dt.minute(), dt.second());
-        mesh::Utils::printHex(Serial, p.author.pub_key, PUB_KEY_SIZE);
+        { char hex[PUB_KEY_SIZE * 2 + 1]; mesh::Utils::toHex(hex, p.author.pub_key, PUB_KEY_SIZE); Serial.print(hex); }
         Serial.printf(";%s\n", p.text);
         count++;
       }
       idx = (idx + 1) % MAX_UNSYNCED_POSTS;
     }
-    sprintf(reply, "OK - %d posts dumped to USB serial", count);
+    sprintf(reply, "OK - %d posts listed", count);
     return true;
   }
 
@@ -1264,11 +1329,352 @@ bool MyMesh::handleStoreCommand(char* command, char* reply) {
       // write the posts still held in RAM back to the fresh store
       _persisted_seq = (_next_seq > MAX_UNSYNCED_POSTS) ? _next_seq - MAX_UNSYNCED_POSTS : 0;
       _post_store.saveClock(getRTCClock()->getCurrentTime());
+#if ROOM_MEMBERS_ACTIVE
+      _members.attach(&_post_store);
+      _members.save();
+#endif
       strcpy(reply, "OK - post store formatted, RAM posts are being re-written");
     } else {
       strcpy(reply, "ERR: format failed");
     }
   }
+  return true;
+}
+#endif
+
+#if ROOM_PERSIST_ACTIVE
+// generic two-step confirmation for destructive commands.
+// Returns true when 'arg' carries the valid one-time code; otherwise fills 'reply' (code issued, or error).
+bool MyMesh::checkConfirm(uint8_t action, const char* arg, const char* warn, const char* cmdline, char* reply) {
+  while (arg && *arg == ' ') arg++;
+  if (arg == NULL || *arg == 0) {
+    uint8_t rnd[2];
+    getRNG()->random(rnd, 2);
+    _confirm_code = 1000 + ((rnd[0] << 8) | rnd[1]) % 9000;
+    _confirm_action = action;
+    _confirm_expiry = futureMillis(60000);
+    snprintf(reply, 150, "WARN: %s. Confirm in 60s: %s %u", warn, cmdline, _confirm_code);
+    return false;
+  }
+  bool valid = _confirm_code != 0 && _confirm_action == action && !millisHasNowPassed(_confirm_expiry)
+               && (uint32_t)atoi(arg) == _confirm_code;
+  _confirm_code = 0;   // single use
+  if (!valid) strcpy(reply, "ERR: wrong or expired code, nothing changed");
+  return valid;
+}
+#endif
+
+#if ROOM_MEMBERS_ACTIVE
+/* ---------------- custom.2: participants, own passwords, export ---------------- */
+
+#define CONFIRM_MEMBER_REMOVE   3
+#define CONFIRM_CLOCK_RESET     4
+
+MyMesh* MyMesh::s_self = NULL;
+
+static const char* roleName(uint8_t role) {
+  switch (role & PERM_ACL_ROLE_MASK) {
+    case PERM_ACL_READ_ONLY: return "ro";
+    case PERM_ACL_READ_WRITE: return "rw";
+    case PERM_ACL_ADMIN: return "admin";
+    default: return "guest";
+  }
+}
+
+static void fmtTime(char* dest, size_t sz, uint32_t t) {
+  if (t == 0) { snprintf(dest, sz, "-"); return; }
+  DateTime dt(t);
+  snprintf(dest, sz, "%04d-%02d-%02d %02d:%02d", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute());
+}
+
+bool MyMesh::isExplicitMember(const ClientInfo* c) {
+  MemberRecord* m = _members.find(c->id.pub_key);
+  return m && (m->flags & MF_EXPLICIT) && !(m->flags & MF_BLOCKED) && (m->role & PERM_ACL_ROLE_MASK) != 0;
+}
+
+bool MyMesh::isBlockedKey(const uint8_t* pub_key) {
+  MemberRecord* m = _members.find(pub_key);
+  return m && (m->flags & MF_BLOCKED);
+}
+
+void MyMesh::touchMember(const uint8_t* pub_key, bool posted) {
+  uint32_t now = getRTCClock()->getCurrentTime();
+  MemberRecord* m = _members.getOrCreate(pub_key, now);
+  if (m == NULL) return;   // register full of configured members: statistics not kept for this one
+  m->last_activity = now;
+  if (posted) {
+    m->post_count++;
+    m->last_post_ts = now;
+  }
+  _members.markDirty();
+}
+
+const char* MyMesh::aliasFor(const uint8_t* pub_key) {
+  if (memcmp(pub_key, self_id.pub_key, PUB_KEY_SIZE) == 0) return _prefs.node_name;   // system posts
+  MemberRecord* m = _members.find(pub_key);
+  return (m && m->alias[0]) ? m->alias : "";
+}
+
+// bring the ACL in line with the register entry (role, block)
+void MyMesh::applyMemberAccess(MemberRecord* m) {
+  uint8_t role = m->role & PERM_ACL_ROLE_MASK;
+  if ((m->flags & MF_BLOCKED) || !(m->flags & MF_EXPLICIT) || role == PERM_ACL_GUEST) {
+    acl.applyPermissions(self_id, m->pub_key, PUB_KEY_SIZE, PERM_ACL_GUEST);   // drops entry + session
+  } else {
+    acl.applyPermissions(self_id, m->pub_key, PUB_KEY_SIZE, role);
+  }
+  dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // trigger acl.save()
+}
+
+int MyMesh::countAclAdmins() {
+  int n = 0;
+  for (int i = 0; i < acl.getNumClients(); i++) if (acl.getClientByIdx(i)->isAdmin()) n++;
+  return n;
+}
+
+void MyMesh::printMemberLine(Print& out, MemberRecord* m) {
+  char line[220], last[20], first[20];
+  fmtTime(last, sizeof(last), m->last_activity);
+  fmtTime(first, sizeof(first), m->first_seen);
+  ClientInfo* c = acl.getClient(m->pub_key, PUB_KEY_SIZE);
+  char sync[48];
+  if (c) {
+    snprintf(sync, sizeof(sync), "acl since=%u pend=%c fail=%u", c->extra.room.sync_since,
+             c->extra.room.pending_ack ? 'y' : 'n', (uint32_t)c->extra.room.push_failures);
+  } else {
+    snprintf(sync, sizeof(sync), "not in acl");
+  }
+  snprintf(line, sizeof(line), "%02X%02X%02X%02X %-23s %-5s %c%c%c%c posts=%u last=%s first=%s %s\r\n",
+           m->pub_key[0], m->pub_key[1], m->pub_key[2], m->pub_key[3], m->alias[0] ? m->alias : "-",
+           roleName(m->role),
+           (m->flags & MF_BLOCKED) ? 'B' : '.', (m->flags & MF_EXPLICIT) ? 'X' : '.',
+           (m->flags & MF_HAS_PW) ? 'P' : '.', (m->flags & MF_NO_SHARED) ? 'N' : '.',
+           m->post_count, last, first, sync);
+  out.write((const uint8_t*)line, strlen(line));
+}
+
+// CSV/JSON string escaping into a line buffer
+static size_t appendEscaped(char* dest, size_t pos, size_t cap, const char* src, char fmt) {
+  for (const char* p = src; *p && pos + 7 < cap; p++) {
+    uint8_t c = (uint8_t)*p;
+    if (fmt == 'c') {
+      if (c == '"') { dest[pos++] = '"'; dest[pos++] = '"'; }
+      else if (c == '\r' || c == '\n') dest[pos++] = ' ';
+      else dest[pos++] = c;
+    } else if (fmt == 'j') {
+      if (c == '"' || c == '\\') { dest[pos++] = '\\'; dest[pos++] = c; }
+      else if (c < 0x20) pos += snprintf(&dest[pos], cap - pos, "\\u%04x", c);
+      else dest[pos++] = c;
+    } else {
+      dest[pos++] = (c == '\r' || c == '\n') ? ' ' : c;
+    }
+  }
+  dest[pos] = 0;
+  return pos;
+}
+
+void MyMesh::exportPosts(Print& out, char fmt) {
+  char line[600];
+  size_t n;
+  bool first = true;
+  if (fmt == 'c') {
+    const char* hdr = "timestamp,utc,alias,author_pubkey,text\r\n";
+    out.write((const uint8_t*)hdr, strlen(hdr));
+  } else if (fmt == 'j') {
+    out.write((const uint8_t*)"[\r\n", 3);
+  }
+  int idx = next_post_idx;
+  for (int k = 0; k < MAX_UNSYNCED_POSTS; k++, idx = (idx + 1) % MAX_UNSYNCED_POSTS) {
+    PostInfo& p = posts[idx];
+    if (p.post_timestamp == 0) continue;
+    DateTime dt(p.post_timestamp);
+    char utc[24], key[PUB_KEY_SIZE * 2 + 1];
+    snprintf(utc, sizeof(utc), "%04d-%02d-%02dT%02d:%02d:%02dZ", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second());
+    mesh::Utils::toHex(key, p.author.pub_key, PUB_KEY_SIZE);
+    const char* alias = aliasFor(p.author.pub_key);
+    if (fmt == 'c') {
+      n = snprintf(line, sizeof(line), "%u,%s,\"", p.post_timestamp, utc);
+      n = appendEscaped(line, n, sizeof(line), alias, 'c');
+      n += snprintf(&line[n], sizeof(line) - n, "\",%s,\"", key);
+      n = appendEscaped(line, n, sizeof(line), p.text, 'c');
+      n += snprintf(&line[n], sizeof(line) - n, "\"\r\n");
+    } else if (fmt == 'j') {
+      n = snprintf(line, sizeof(line), "%s{\"ts\":%u,\"utc\":\"%s\",\"alias\":\"", first ? "" : ",\r\n", p.post_timestamp, utc);
+      n = appendEscaped(line, n, sizeof(line), alias, 'j');
+      n += snprintf(&line[n], sizeof(line) - n, "\",\"author\":\"%s\",\"text\":\"", key);
+      n = appendEscaped(line, n, sizeof(line), p.text, 'j');
+      n += snprintf(&line[n], sizeof(line) - n, "\"}");
+    } else {
+      n = snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d %s (%02X%02X%02X%02X): ", dt.year(), dt.month(), dt.day(),
+                   dt.hour(), dt.minute(), alias[0] ? alias : "?", p.author.pub_key[0], p.author.pub_key[1],
+                   p.author.pub_key[2], p.author.pub_key[3]);
+      n = appendEscaped(line, n, sizeof(line), p.text, 't');
+      n += snprintf(&line[n], sizeof(line) - n, "\r\n");
+    }
+    out.write((const uint8_t*)line, n);
+    first = false;
+  }
+  if (fmt == 'j') out.write((const uint8_t*)"\r\n]\r\n", 5);
+}
+
+// parse "<key> rest": resolves the member, returns pointer to rest (or NULL + reply on error)
+static char* splitArg(char* args) {
+  char* sp = strchr(args, ' ');
+  if (!sp) return args + strlen(args);
+  *sp++ = 0;
+  while (*sp == ' ') sp++;
+  return sp;
+}
+
+bool MyMesh::handleMemberCommand(char* command, char* reply) {
+  if (strcmp(command, "room.clock.reset") == 0 || strncmp(command, "room.clock.reset ", 17) == 0) {
+    if (!checkConfirm(CONFIRM_CLOCK_RESET, command + 16, "removes the clock checkpoint (post timestamps stay)",
+                      "room.clock.reset", reply)) return true;
+    strcpy(reply, _post_store.clearClock() ? "OK - clock checkpoint removed, set clock with 'time' or 'clock sync'"
+                                           : "ERR: store not available");
+    return true;
+  }
+
+  if (strncmp(command, "export", 6) == 0 && (command[6] == 0 || command[6] == ' ')) {
+    const char* f = command + 6;
+    while (*f == ' ') f++;
+    char fmt = strcmp(f, "csv") == 0 ? 'c' : strcmp(f, "json") == 0 ? 'j' : strcmp(f, "txt") == 0 ? 't' : 0;
+    if (!fmt) { strcpy(reply, "ERR: export csv|json|txt"); return true; }
+    if (_cli_out == NULL) { strcpy(reply, "ERR: only via USB or Ethernet CLI"); return true; }
+    exportPosts(*_cli_out, fmt);
+    strcpy(reply, "OK - export done");
+    return true;
+  }
+
+  if (strncmp(command, "member.", 7) != 0) return false;
+  char* cmd = command + 7;
+
+  if (strcmp(cmd, "list") == 0) {
+    if (_cli_out == NULL) { strcpy(reply, "ERR: only via USB or Ethernet CLI"); return true; }
+    const char* hdr = "key      alias                   role  BXPN stats\r\n";
+    _cli_out->write((const uint8_t*)hdr, strlen(hdr));
+    for (int i = 0; i < _members.count(); i++) printMemberLine(*_cli_out, _members.byIdx(i));
+    sprintf(reply, "OK - %d members%s", _members.count(), _members.hasStorage() ? "" : " (NOT persistent: store unformatted)");
+    return true;
+  }
+
+  if (strncmp(cmd, "add ", 4) == 0) {
+    char* hex = cmd + 4;
+    while (*hex == ' ') hex++;
+    char* rest = splitArg(hex);
+    uint8_t key[PUB_KEY_SIZE];
+    if (strlen(hex) != PUB_KEY_SIZE * 2 || !mesh::Utils::fromHex(key, PUB_KEY_SIZE, hex)) {
+      strcpy(reply, "ERR: member.add <64 hex pubkey> [role 1-3]"); return true;
+    }
+    int role = *rest ? atoi(rest) : PERM_ACL_READ_WRITE;
+    if (role < 1 || role > 3) { strcpy(reply, "ERR: role 1=ro 2=rw 3=admin"); return true; }
+    MemberRecord* m = _members.getOrCreate(key, getRTCClock()->getCurrentTime());
+    if (!m) { strcpy(reply, "ERR: register full"); return true; }
+    m->role = role;
+    m->flags |= MF_EXPLICIT;
+    m->flags &= ~MF_BLOCKED;
+    applyMemberAccess(m);
+    _members.save();
+    sprintf(reply, "OK - member %02X%02X%02X%02X added as %s", key[0], key[1], key[2], key[3], roleName(role));
+    return true;
+  }
+
+  // all other commands: member.<sub> <key> [args]
+  char* sub = cmd;
+  char* args = strchr(sub, ' ');
+  if (!args) { strcpy(reply, "ERR: member.list|show|add|alias|role|block|unblock|passwd|shared|remove"); return true; }
+  *args++ = 0;
+  while (*args == ' ') args++;
+  char* rest = splitArg(args);
+  bool ambiguous;
+  MemberRecord* m = _members.findByHexPrefix(args, &ambiguous);
+  if (!m) {
+    strcpy(reply, ambiguous ? "ERR: key prefix ambiguous, give more hex digits" : "ERR: member not found (>= 8 hex digits)");
+    return true;
+  }
+  char kp[9];
+  snprintf(kp, sizeof(kp), "%02X%02X%02X%02X", m->pub_key[0], m->pub_key[1], m->pub_key[2], m->pub_key[3]);
+  ClientInfo* c = acl.getClient(m->pub_key, PUB_KEY_SIZE);
+  bool is_admin = c && c->isAdmin();
+
+  if (strcmp(sub, "show") == 0) {
+    char last[20], first[20], lp[20];
+    fmtTime(last, sizeof(last), m->last_activity);
+    fmtTime(first, sizeof(first), m->first_seen);
+    fmtTime(lp, sizeof(lp), m->last_post_ts);
+    snprintf(reply, 150, "%s '%s' %s%s%s%s posts=%u lastpost=%s last=%s first=%s %s", kp, m->alias, roleName(m->role),
+             (m->flags & MF_BLOCKED) ? " BLOCKED" : "", (m->flags & MF_HAS_PW) ? " ownpw" : "",
+             (m->flags & MF_NO_SHARED) ? " noshared" : "", m->post_count, lp, last, first, c ? "acl" : "-");
+    return true;
+  }
+  if (strcmp(sub, "alias") == 0) {
+    if (*rest == 0) { m->alias[0] = 0; }
+    else if (!MemberStore::isValidAlias(rest)) { strcpy(reply, "ERR: alias 1-23 chars, no control chars or , ; \" \\ < > &"); return true; }
+    else { StrHelper::strncpy(m->alias, rest, MEMBER_ALIAS_SIZE); }
+    _members.save();
+    sprintf(reply, "OK - %s alias '%s'", kp, m->alias);
+    return true;
+  }
+  if (strcmp(sub, "role") == 0) {
+    int role = atoi(rest);
+    if (*rest == 0 || role < 0 || role > 3) { strcpy(reply, "ERR: member.role <key> <0=guest 1=ro 2=rw 3=admin>"); return true; }
+    if (is_admin && role != PERM_ACL_ADMIN && countAclAdmins() <= 1) { strcpy(reply, "ERR: last admin cannot be demoted"); return true; }
+    m->role = role;
+    m->flags |= MF_EXPLICIT;   // also for guest: role 0 stays sticky (room password then gives guest only)
+    applyMemberAccess(m);
+    _members.save();
+    sprintf(reply, "OK - %s role %s", kp, roleName(role));
+    return true;
+  }
+  if (strcmp(sub, "block") == 0 || strcmp(sub, "unblock") == 0) {
+    bool block = sub[0] == 'b';
+    if (block && is_admin) { strcpy(reply, "ERR: is admin, change role first"); return true; }
+    if (block) m->flags |= MF_BLOCKED; else m->flags &= ~MF_BLOCKED;
+    applyMemberAccess(m);   // block: drops ACL entry and session immediately
+    _members.save();
+    sprintf(reply, "OK - %s %s", kp, block ? "blocked" : "unblocked");
+    return true;
+  }
+  if (strcmp(sub, "passwd") == 0) {
+    if (*rest == 0) {
+      MemberStore::setPassword(m, NULL, NULL);
+      _members.save();
+      sprintf(reply, "OK - %s own password removed, room password allowed", kp);
+      return true;
+    }
+    if (strlen(rest) > 15) { strcpy(reply, "ERR: max 15 characters (protocol limit)"); return true; }
+    uint8_t salt[8];
+    getRNG()->random(salt, sizeof(salt));
+    MemberStore::setPassword(m, rest, salt);
+    memset(rest, 0, strlen(rest));   // don't keep the plain text in the command buffer
+    m->flags |= MF_NO_SHARED | MF_EXPLICIT;
+    if ((m->role & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) m->role = PERM_ACL_READ_WRITE;
+    applyMemberAccess(m);
+    _members.save();
+    sprintf(reply, "OK - %s own password set, room password now refused for this member", kp);
+    return true;
+  }
+  if (strcmp(sub, "shared") == 0) {
+    if (strcmp(rest, "on") == 0) m->flags &= ~MF_NO_SHARED;
+    else if (strcmp(rest, "off") == 0) m->flags |= MF_NO_SHARED;
+    else { strcpy(reply, "ERR: member.shared <key> on|off"); return true; }
+    _members.save();
+    sprintf(reply, "OK - %s room password %s", kp, (m->flags & MF_NO_SHARED) ? "refused" : "allowed");
+    return true;
+  }
+  if (strcmp(sub, "remove") == 0) {
+    if (is_admin) { strcpy(reply, "ERR: is admin, change role first"); return true; }
+    char cmdline[40];
+    snprintf(cmdline, sizeof(cmdline), "member.remove %s", kp);
+    if (!checkConfirm(CONFIRM_MEMBER_REMOVE, rest, "removes member + ACL entry (posts stay)", cmdline, reply)) return true;
+    m->flags &= ~MF_EXPLICIT;
+    applyMemberAccess(m);
+    _members.remove(m->pub_key);
+    _members.save();
+    sprintf(reply, "OK - %s removed", kp);
+    return true;
+  }
+  strcpy(reply, "ERR: unknown member command");
   return true;
 }
 #endif

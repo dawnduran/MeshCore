@@ -244,6 +244,33 @@ bool PostStore::loadClock(uint32_t* t) {
   return true;
 }
 
+bool PostStore::clearClock() {
+  if (_state != ST_OK) return false;
+  return !RoomFS.exists(CLOCK_FILE) || RoomFS.remove(CLOCK_FILE);
+}
+
+bool PostStore::writeFileAtomic(const char* path, const uint8_t* data, size_t len) {
+  if (_state != ST_OK) return false;
+  char tmp[40];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  if (RoomFS.exists(tmp)) RoomFS.remove(tmp);
+  File f = RoomFS.open(tmp, FILE_O_WRITE);
+  if (!f) return false;
+  bool ok = f.write(data, len) == len;
+  f.close();
+  if (!ok) { RoomFS.remove(tmp); return false; }
+  return RoomFS.rename(tmp, path);   // atomic replace in LittleFS
+}
+
+int PostStore::readFile(const char* path, uint8_t* dest, size_t max_len) {
+  if (_state != ST_OK) return -1;
+  File f = RoomFS.open(path, FILE_O_READ);
+  if (!f) return -1;
+  int n = f.read(dest, max_len);
+  f.close();
+  return n;
+}
+
 static int countBlock(void* data, lfs_block_t block) {
   (void)block;
   (*(uint32_t*)data)++;

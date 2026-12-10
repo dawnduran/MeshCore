@@ -76,6 +76,12 @@ public:
 
   bool saveClock(uint32_t t);
   bool loadClock(uint32_t* t);
+  bool clearClock();
+
+  // generic helpers for other custom modules (files under /room)
+  bool writeFileAtomic(const char* path, const uint8_t* data, size_t len);   // tmp + rename
+  int  readFile(const char* path, uint8_t* dest, size_t max_len);            // bytes read, -1 if missing
+  static uint32_t crc32(const uint8_t* data, size_t len);
 
   State getState() const { return _state; }
   const char* getStateName() const;
@@ -88,7 +94,6 @@ private:
 
   bool appendInt(uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text);
   static void segName(char* dest, int seg);
-  static uint32_t crc32(const uint8_t* data, size_t len);
   static bool isValid(const PostRecord& r);
 };
 

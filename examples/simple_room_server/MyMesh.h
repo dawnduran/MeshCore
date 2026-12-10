@@ -26,6 +26,7 @@
 #include <RTClib.h>
 #include <target.h>
 #include "PostStore.h"
+#include "MemberStore.h"
 
 /* ------------------------------ Config -------------------------------- */
 
@@ -123,6 +124,23 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void restorePosts();
   void persistPendingPosts();
   bool handleStoreCommand(char* command, char* reply);
+  bool checkConfirm(uint8_t action, const char* arg, const char* warn, const char* cmdline, char* reply);
+#endif
+  Print* _cli_out;   // sink for multi-line CLI output (USB or Ethernet), NULL for LoRa admin CLI
+#if ROOM_MEMBERS_ACTIVE
+  // custom.2: participant register
+  MemberStore _members;
+  unsigned long _next_member_save;
+  static MyMesh* s_self;
+  bool isExplicitMember(const ClientInfo* c);
+  bool isBlockedKey(const uint8_t* pub_key);
+  void touchMember(const uint8_t* pub_key, bool posted);
+  const char* aliasFor(const uint8_t* pub_key);
+  void applyMemberAccess(MemberRecord* m);
+  int countAclAdmins();
+  bool handleMemberCommand(char* command, char* reply);
+  void exportPosts(Print& out, char fmt);
+  void printMemberLine(Print& out, MemberRecord* m);
 #endif
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
@@ -224,6 +242,7 @@ public:
   void updateFloodAdvertTimer() override;
 
   void setLoggingOn(bool enable) override { _logging = enable; }
+  void setCliOutput(Print* out) { _cli_out = out; }
 
   void eraseLogFile() override {
     _fs->remove(PACKET_LOG_FILE);

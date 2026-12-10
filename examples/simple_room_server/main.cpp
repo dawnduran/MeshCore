@@ -17,6 +17,24 @@ void halt() {
 }
 
 static char command[MAX_POST_TEXT_LEN+1];
+
+#if defined(ETHERNET_ENABLED) && defined(ETHERNET_CLI_LOGIN)
+// Ethernet CLI login uses the admin password (constant-time compare)
+static bool eth_check_admin_password(const char* pw) {
+  const char* ref = the_mesh.getNodePrefs()->password;
+  const size_t n = sizeof(the_mesh.getNodePrefs()->password);
+  if (pw == NULL) return false;
+  size_t lp = strlen(pw), lr = strnlen(ref, n);
+  if (lp == 0 || lp >= n || lr == 0) return false;
+  uint8_t diff = (uint8_t)(lp ^ lr);
+  for (size_t i = 0; i < n - 1; i++) {
+    char a = i < lp ? pw[i] : 0;
+    char b = i < lr ? ref[i] : 0;
+    diff |= (uint8_t)(a ^ b);
+  }
+  return diff == 0;
+}
+#endif
 #ifdef ETHERNET_ENABLED
 static char ethernet_command[MAX_POST_TEXT_LEN+1];
 #endif
@@ -87,6 +105,9 @@ void setup() {
 #endif
 
 #ifdef ETHERNET_ENABLED
+  #ifdef ETHERNET_CLI_LOGIN
+  ethernet_pw_check = eth_check_admin_password;
+  #endif
   ethernet_start_task();
 #endif
 
@@ -124,6 +145,7 @@ void loop() {
     command[len - 1] = 0;  // replace newline with C string null terminator
     char reply[160];
     reply[0] = 0;
+    the_mesh.setCliOutput(&Serial);   // multi-line output (member.list, export ...) goes to USB
 #ifdef ETHERNET_ENABLED
     if (!ethernet_handle_command(command, reply)) {
       the_mesh.handleCommand(0, command, reply);
@@ -131,6 +153,7 @@ void loop() {
 #else
     the_mesh.handleCommand(0, command, reply);  // NOTE: there is no sender_timestamp via serial!
 #endif
+    the_mesh.setCliOutput(NULL);
     if (reply[0]) {
       Serial.print("  -> "); Serial.println(reply);
     }
@@ -143,8 +166,15 @@ void loop() {
   if (ethernet_read_line(ethernet_command, sizeof(ethernet_command))) {
     char reply[160];
     reply[0] = 0;
+#ifdef ETHERNET_CLI_LOGIN
+    if (ethernet_gate_command(ethernet_command, reply)) {
+      // consumed by login gate
+    } else
+#endif
     if (!ethernet_handle_command(ethernet_command, reply)) {
+      the_mesh.setCliOutput(&ethernet_client);
       the_mesh.handleCommand(0, ethernet_command, reply);
+      the_mesh.setCliOutput(NULL);
     }
     ethernet_send_reply(reply);
     ethernet_command[0] = 0;
