@@ -63,7 +63,11 @@ void MyMesh::storePost(const mesh::Identity &author, const char *postData) {
   MESH_DEBUG_PRINTLN("room.post: timestamp=%u", posts[idx].post_timestamp);
   next_post_idx = (next_post_idx + 1) % MAX_UNSYNCED_POSTS;
 #if ROOM_PERSIST_ACTIVE
-  _next_seq++;   // written to flash from loop(), see persistPendingPosts()
+  _next_seq++;
+  // Write-through: commit to flash BEFORE the caller schedules the ACK, so a post the
+  // sender sees as delivered survives a total power loss. Unacknowledged posts are
+  // re-sent by the companion anyway.
+  persistPendingPosts();
 #endif
 
   next_push = futureMillis(PUSH_NOTIFY_DELAY_MILLIS);
@@ -1155,10 +1159,12 @@ void MyMesh::restorePosts() {
 void MyMesh::persistPendingPosts() {
   if (_post_store.getState() != PostStore::ST_OK) return;
 
-  if (_persisted_seq != _next_seq) {   // at most one flash write per loop() pass
+  if (_persisted_seq != _next_seq) {
     if (_next_seq - _persisted_seq > MAX_UNSYNCED_POSTS) {
       _persisted_seq = _next_seq - MAX_UNSYNCED_POSTS;   // older ones are no longer in RAM
     }
+    // normally exactly one pending post (write-through); after room.format up to 256 are
+    // re-written, one per loop() pass, to keep the loop responsive
     PostInfo& p = posts[_persisted_seq % MAX_UNSYNCED_POSTS];
     if (p.post_timestamp != 0) {   // skip cleared slots
       _post_store.append(_persisted_seq, p.post_timestamp, p.author.pub_key, p.text);
@@ -1177,9 +1183,10 @@ bool MyMesh::handleStoreCommand(char* command, char* reply) {
     uint32_t fs_used, fs_total;
     _post_store.getUsage(&fs_used, &fs_total);
     const PostStore::Stats& st = _post_store.getStats();
-    snprintf(reply, 150, "store=%s posts=%d/%d seq=%u pend=%u rec=%u crc=%u stale=%u wr=%u werr=%u fs=%u/%uB",
+    snprintf(reply, 150, "store=%s posts=%d/%d seq=%u pend=%u rec=%u crc=%u stale=%u wr=%u werr=%u wms=%u/%u fs=%u/%uB",
              _post_store.getStateName(), used, MAX_UNSYNCED_POSTS, _next_seq, _next_seq - _persisted_seq,
-             st.recovered, st.crc_errors, st.stale, st.writes, st.write_errors, fs_used, fs_total);
+             st.recovered, st.crc_errors, st.stale, st.writes, st.write_errors, st.last_write_ms, st.max_write_ms,
+             fs_used, fs_total);
     return true;
   }
   if (strncmp(command, "room.show", 9) == 0 && (command[9] == 0 || command[9] == ' ')) {

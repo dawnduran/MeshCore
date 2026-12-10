@@ -135,6 +135,15 @@ int PostStore::recover(RecoverFn fn, void* ctx, uint32_t max_records, uint32_t* 
 
 bool PostStore::append(uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text) {
   if (_state != ST_OK) return false;
+  unsigned long t0 = millis();
+  bool ok = appendInt(seq, timestamp, author, text);
+  unsigned long dt = millis() - t0;
+  _stats.last_write_ms = dt > 0xFFFF ? 0xFFFF : (uint16_t)dt;
+  if (_stats.last_write_ms > _stats.max_write_ms) _stats.max_write_ms = _stats.last_write_ms;
+  return ok;
+}
+
+bool PostStore::appendInt(uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text) {
 
   PostRecord r;
   memset(&r, 0, sizeof(r));

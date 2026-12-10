@@ -56,6 +56,8 @@ public:
     uint16_t stale;         // valid but outdated records skipped at boot
     uint16_t write_errors;  // failed appends since boot
     uint32_t writes;        // successful appends since boot
+    uint16_t last_write_ms; // duration of the last append (flash commit included)
+    uint16_t max_write_ms;  // longest append since boot
   };
 
   PostStore();
@@ -84,6 +86,7 @@ private:
   State _state;
   Stats _stats;
 
+  bool appendInt(uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text);
   static void segName(char* dest, int seg);
   static uint32_t crc32(const uint8_t* data, size_t len);
   static bool isValid(const PostRecord& r);
