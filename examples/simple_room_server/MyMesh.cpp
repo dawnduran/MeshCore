@@ -517,6 +517,13 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
           send_ack = false; // and no ACK...  user shoudn't be sending these
         }
       } else { // TXT_TYPE_PLAIN
+#if ROOM_MEMBERS_ACTIVE
+        if ((client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_READ_ONLY && !isBlockedKey(client->id.pub_key)
+            && data[5] == '/' && (is_retry || handleMemberChatCommand(client, (const char *)&data[5]))) {
+          temp[5] = 0;
+          send_ack = true;   // read-only members may set their name, but not post
+        } else
+#endif
         if ((client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST
             || (client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_READ_ONLY   // custom: read-only may not post
 #if ROOM_MEMBERS_ACTIVE
@@ -526,6 +533,13 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
           temp[5] = 0;      // no reply
           send_ack = false; // no ACK
         } else {
+#if ROOM_MEMBERS_ACTIVE
+          if (!is_retry && handleMemberChatCommand(client, (const char *)&data[5])) {
+            // member chat command: acknowledged, answered privately, never stored or distributed
+          } else if (is_retry && data[5] == '/') {
+            // retry of a command: ACK again only
+          } else
+#endif
           if (!is_retry) {
             addPost(client, (const char *)&data[5]);
 #if ROOM_MEMBERS_ACTIVE
@@ -674,6 +688,17 @@ void MyMesh::onAckRecv(mesh::Packet *packet, uint32_t ack_crc) {
   if (processAck((uint8_t *)&ack_crc)) {
     packet->markDoNotRetransmit(); // ACK was for this node, so don't retransmit
   }
+#if ROOM_MEMBERS_ACTIVE
+  else {
+    for (int i = 0; i < 4; i++) {
+      if (_notice_acks[i] && _notice_acks[i] == ack_crc) {   // ACK for one of our private notices
+        _notice_acks[i] = 0;
+        packet->markDoNotRetransmit();
+        break;
+      }
+    }
+  }
+#endif
 }
 
 MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondClock &ms, mesh::RNG &rng,
@@ -742,6 +767,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 #if ROOM_MEMBERS_ACTIVE
   s_self = this;
   _next_member_save = 0;
+  memset(_notices, 0, sizeof(_notices));
+  memset(_notice_acks, 0, sizeof(_notice_acks));
+  _notice_ack_idx = 0;
 #endif
 #if ROOM_PERSIST_ACTIVE
   _next_seq = _persisted_seq = 0;
@@ -1178,6 +1206,7 @@ void MyMesh::loop() {
   persistPendingPosts();
 #endif
 #if ROOM_MEMBERS_ACTIVE
+  processNotices();
   if (_members.isDirty() && _members.hasStorage() && millisHasNowPassed(_next_member_save)) {
     _members.save();   // statistics are written at most every 15 minutes
     _next_member_save = futureMillis(15UL * 60UL * 1000UL);
@@ -1461,11 +1490,13 @@ void MyMesh::printMemberLine(Print& out, MemberRecord* m) {
   } else {
     snprintf(sync, sizeof(sync), "not in acl");
   }
-  snprintf(line, sizeof(line), "%02X%02X%02X%02X %-23s %-5s %c%c%c%c posts=%u last=%s first=%s %s\r\n",
+  snprintf(line, sizeof(line), "%02X%02X%02X%02X %-23s %-23s %-5s %c%c%c%c%c posts=%u last=%s first=%s %s\r\n",
            m->pub_key[0], m->pub_key[1], m->pub_key[2], m->pub_key[3], m->alias[0] ? m->alias : "-",
+           m->device_name[0] ? m->device_name : "-",
            roleName(m->role),
            (m->flags & MF_BLOCKED) ? 'B' : '.', (m->flags & MF_EXPLICIT) ? 'X' : '.',
            (m->flags & MF_HAS_PW) ? 'P' : '.', (m->flags & MF_NO_SHARED) ? 'N' : '.',
+           (m->flags & MF_ALIAS_LOCKED) ? 'L' : '.',
            m->post_count, last, first, sync);
   out.write((const uint8_t*)line, strlen(line));
 }
@@ -1495,7 +1526,7 @@ void MyMesh::exportPosts(Print& out, char fmt) {
   size_t n;
   bool first = true;
   if (fmt == 'c') {
-    const char* hdr = "timestamp,utc,alias,author_pubkey,text\r\n";
+    const char* hdr = "timestamp,utc,alias,device_name,author_pubkey,text\r\n";
     out.write((const uint8_t*)hdr, strlen(hdr));
   } else if (fmt == 'j') {
     out.write((const uint8_t*)"[\r\n", 3);
@@ -1509,21 +1540,27 @@ void MyMesh::exportPosts(Print& out, char fmt) {
     snprintf(utc, sizeof(utc), "%04d-%02d-%02dT%02d:%02d:%02dZ", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second());
     mesh::Utils::toHex(key, p.author.pub_key, PUB_KEY_SIZE);
     const char* alias = aliasFor(p.author.pub_key);
+    MemberRecord* am = _members.find(p.author.pub_key);
+    const char* dev = am ? am->device_name : "";
     if (fmt == 'c') {
       n = snprintf(line, sizeof(line), "%u,%s,\"", p.post_timestamp, utc);
       n = appendEscaped(line, n, sizeof(line), alias, 'c');
+      n += snprintf(&line[n], sizeof(line) - n, "\",\"");
+      n = appendEscaped(line, n, sizeof(line), dev, 'c');
       n += snprintf(&line[n], sizeof(line) - n, "\",%s,\"", key);
       n = appendEscaped(line, n, sizeof(line), p.text, 'c');
       n += snprintf(&line[n], sizeof(line) - n, "\"\r\n");
     } else if (fmt == 'j') {
       n = snprintf(line, sizeof(line), "%s{\"ts\":%u,\"utc\":\"%s\",\"alias\":\"", first ? "" : ",\r\n", p.post_timestamp, utc);
       n = appendEscaped(line, n, sizeof(line), alias, 'j');
+      n += snprintf(&line[n], sizeof(line) - n, "\",\"device_name\":\"");
+      n = appendEscaped(line, n, sizeof(line), dev, 'j');
       n += snprintf(&line[n], sizeof(line) - n, "\",\"author\":\"%s\",\"text\":\"", key);
       n = appendEscaped(line, n, sizeof(line), p.text, 'j');
       n += snprintf(&line[n], sizeof(line) - n, "\"}");
     } else {
       n = snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d %s (%02X%02X%02X%02X): ", dt.year(), dt.month(), dt.day(),
-                   dt.hour(), dt.minute(), alias[0] ? alias : "?", p.author.pub_key[0], p.author.pub_key[1],
+                   dt.hour(), dt.minute(), alias[0] ? alias : (dev[0] ? dev : "?"), p.author.pub_key[0], p.author.pub_key[1],
                    p.author.pub_key[2], p.author.pub_key[3]);
       n = appendEscaped(line, n, sizeof(line), p.text, 't');
       n += snprintf(&line[n], sizeof(line) - n, "\r\n");
@@ -1568,7 +1605,7 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
 
   if (strcmp(cmd, "list") == 0) {
     if (_cli_out == NULL) { strcpy(reply, "ERR: only via USB or Ethernet CLI"); return true; }
-    const char* hdr = "key      alias                   role  BXPN stats\r\n";
+    const char* hdr = "key      alias                   device name             role  BXPNL stats\r\n";
     _cli_out->write((const uint8_t*)hdr, strlen(hdr));
     for (int i = 0; i < _members.count(); i++) printMemberLine(*_cli_out, _members.byIdx(i));
     sprintf(reply, "OK - %d members%s", _members.count(), _members.hasStorage() ? "" : " (NOT persistent: store unformatted)");
@@ -1604,9 +1641,9 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
   while (*args == ' ') args++;
   char* rest = splitArg(args);
   bool ambiguous;
-  MemberRecord* m = _members.findByHexPrefix(args, &ambiguous);
+  MemberRecord* m = _members.resolve(args, &ambiguous);   // hex prefix, alias or device name
   if (!m) {
-    strcpy(reply, ambiguous ? "ERR: key prefix ambiguous, give more hex digits" : "ERR: member not found (>= 8 hex digits)");
+    strcpy(reply, ambiguous ? "ERR: ambiguous, give more hex digits" : "ERR: member not found (key >= 8 hex, alias or device name)");
     return true;
   }
   char kp[9];
@@ -1619,17 +1656,18 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
     fmtTime(last, sizeof(last), m->last_activity);
     fmtTime(first, sizeof(first), m->first_seen);
     fmtTime(lp, sizeof(lp), m->last_post_ts);
-    snprintf(reply, 150, "%s '%s' %s%s%s%s posts=%u lastpost=%s last=%s first=%s %s", kp, m->alias, roleName(m->role),
+    snprintf(reply, 150, "%s '%s' dev='%s' %s%s%s%s posts=%u lastpost=%s last=%s first=%s %s", kp, m->alias, m->device_name, roleName(m->role),
              (m->flags & MF_BLOCKED) ? " BLOCKED" : "", (m->flags & MF_HAS_PW) ? " ownpw" : "",
              (m->flags & MF_NO_SHARED) ? " noshared" : "", m->post_count, lp, last, first, c ? "acl" : "-");
     return true;
   }
   if (strcmp(sub, "alias") == 0) {
-    if (*rest == 0) { m->alias[0] = 0; }
+    if (*rest == 0) { m->alias[0] = 0; m->flags &= ~MF_ALIAS_LOCKED; }   // cleared: member may use /name again
     else if (!MemberStore::isValidAlias(rest)) { strcpy(reply, "ERR: alias 1-23 chars, no control chars or , ; \" \\ < > &"); return true; }
-    else { StrHelper::strncpy(m->alias, rest, MEMBER_ALIAS_SIZE); }
+    else if (_members.aliasTaken(rest, m)) { strcpy(reply, "ERR: alias already used by another member"); return true; }
+    else { StrHelper::strncpy(m->alias, rest, MEMBER_ALIAS_SIZE); m->flags |= MF_ALIAS_LOCKED; }
     _members.save();
-    sprintf(reply, "OK - %s alias '%s'", kp, m->alias);
+    sprintf(reply, "OK - %s alias '%s'%s", kp, m->alias, m->alias[0] ? " (locked)" : " (cleared, /name allowed)");
     return true;
   }
   if (strcmp(sub, "role") == 0) {
@@ -1692,6 +1730,149 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
     return true;
   }
   strcpy(reply, "ERR: unknown member command");
+  return true;
+}
+#endif
+
+#if ROOM_MEMBERS_ACTIVE
+// automatic: remember the companion's advertised name for members we know (never creates entries)
+void MyMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp,
+                          const uint8_t* app_data, size_t app_data_len) {
+  mesh::Mesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);   // chain to super impl
+  MemberRecord* m = _members.find(id.pub_key);
+  if (m == NULL) return;
+  AdvertDataParser parser(app_data, app_data_len);
+  if (!parser.isValid() || !parser.hasName()) return;
+  char name[MEMBER_DEVNAME_SIZE];
+  StrHelper::strncpy(name, parser.getName(), sizeof(name));
+  for (char* p = name; *p; p++) if ((uint8_t)*p < 0x20) *p = ' ';   // no control chars in CLI/CSV
+  if (strcmp(name, m->device_name) != 0) {
+    strcpy(m->device_name, name);
+    _members.markDirty();   // written with the next lazy save
+  }
+}
+
+// Member chat commands, typed as a normal room message in the official app.
+// Returns false for anything that is not a known command (then it is posted as usual).
+bool MyMesh::handleMemberChatCommand(ClientInfo* client, const char* text) {
+  if (text[0] != '/') return false;
+  const char* cmd = text + 1;
+  int clen = 0;
+  while (cmd[clen] && cmd[clen] != ' ') clen++;
+  const char* arg = cmd + clen;
+  while (*arg == ' ') arg++;
+  char reply[MAX_POST_TEXT_LEN + 1];
+
+  bool is_help = clen == 4 && strncasecmp(cmd, "help", 4) == 0;
+  bool is_name = clen == 4 && strncasecmp(cmd, "name", 4) == 0;
+  bool is_pw = clen == 6 && strncasecmp(cmd, "passwd", 6) == 0;
+  bool is_who = clen == 6 && strncasecmp(cmd, "whoami", 6) == 0;
+  if (!(is_help || is_name || is_pw || is_who)) return false;
+
+  uint32_t now = getRTCClock()->getCurrentTime();
+  MemberRecord* m = _members.getOrCreate(client->id.pub_key, now);
+
+  if (is_help) {
+    StrHelper::strncpy(reply, "Befehle: /name <Name> = Anzeigename | /passwd <neu> = eigenes Passwort (max 15) | /whoami = deine Daten | /help", sizeof(reply));
+  } else if (m == NULL) {
+    StrHelper::strncpy(reply, "Teilnehmerliste ist voll, bitte Admin fragen.", sizeof(reply));
+  } else if (is_name) {
+    char buf[MEMBER_ALIAS_SIZE + 8];
+    StrHelper::strncpy(buf, arg, sizeof(buf));
+    int len = strlen(buf);
+    while (len > 0 && buf[len - 1] == ' ') buf[--len] = 0;
+    if (m->flags & MF_ALIAS_LOCKED) {
+      snprintf(reply, sizeof(reply), "Dein Name '%s' wurde vom Admin festgelegt.", m->alias);
+    } else if (len == 0) {
+      m->alias[0] = 0; _members.save();
+      StrHelper::strncpy(reply, "Name entfernt.", sizeof(reply));
+    } else if (len >= MEMBER_ALIAS_SIZE || !MemberStore::isValidAlias(buf)) {
+      StrHelper::strncpy(reply, "Name ungueltig: 1-23 Zeichen, ohne , ; \" \\ < > &", sizeof(reply));
+    } else if (_members.aliasTaken(buf, m) || strcasecmp(buf, _prefs.node_name) == 0) {
+      snprintf(reply, sizeof(reply), "Der Name '%s' ist schon vergeben.", buf);
+    } else {
+      strcpy(m->alias, buf); _members.save();
+      snprintf(reply, sizeof(reply), "Dein Name ist jetzt '%s'.", m->alias);
+    }
+  } else if (is_pw) {
+    size_t len = strlen(arg);
+    if (len == 0) {
+      StrHelper::strncpy(reply, "Nutzung: /passwd <neues Passwort> (1-15 Zeichen)", sizeof(reply));
+    } else if (len > 15) {
+      StrHelper::strncpy(reply, "Passwort zu lang: max 15 Zeichen. Nichts geaendert.", sizeof(reply));
+    } else {
+      uint8_t salt[8];
+      getRNG()->random(salt, sizeof(salt));
+      MemberStore::setPassword(m, arg, salt);
+      m->flags |= MF_NO_SHARED | MF_EXPLICIT;
+      uint8_t role = client->permissions & PERM_ACL_ROLE_MASK;
+      if (role == PERM_ACL_GUEST) role = PERM_ACL_READ_ONLY;
+      if (!client->isAdmin()) m->role = role;   // keep the current access, now bound to the own password
+      _members.save();
+      dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // persist ACL entry
+      StrHelper::strncpy(reply, "Passwort gesetzt. Melde dich ab jetzt damit an; das Raum-Passwort gilt fuer dich nicht mehr.", sizeof(reply));
+    }
+  } else {   // whoami
+    snprintf(reply, sizeof(reply), "Name: %s | Geraet: %s | Rolle: %s | Posts: %u | eigenes Passwort: %s",
+             m->alias[0] ? m->alias : "-", m->device_name[0] ? m->device_name : "-",
+             roleName(client->permissions), m->post_count, (m->flags & MF_HAS_PW) ? "ja" : "nein");
+  }
+  queueNotice(client->id.pub_key, reply);
+  return true;
+}
+
+void MyMesh::queueNotice(const uint8_t* pub_key, const char* text) {
+  int slot = -1;
+  for (int i = 0; i < 4; i++) {
+    if (_notices[i].used && memcmp(_notices[i].pub_key, pub_key, PUB_KEY_SIZE) == 0) { slot = i; break; }   // replace older
+    if (!_notices[i].used && slot < 0) slot = i;
+  }
+  if (slot < 0) return;   // all slots busy: drop (member can repeat the command)
+  _notices[slot].used = true;
+  memcpy(_notices[slot].pub_key, pub_key, PUB_KEY_SIZE);
+  StrHelper::strncpy(_notices[slot].text, text, sizeof(_notices[slot].text));
+  _notices[slot].not_before = futureMillis(3000);   // let our ACK go out first
+}
+
+void MyMesh::processNotices() {
+  for (int i = 0; i < 4; i++) {
+    PendingNotice& n = _notices[i];
+    if (!n.used || !millisHasNowPassed(n.not_before)) continue;
+    ClientInfo* c = acl.getClient(n.pub_key, PUB_KEY_SIZE);
+    if (c == NULL || isBlockedKey(n.pub_key)) { n.used = false; continue; }   // gone or blocked: drop
+    // only when nothing is in flight and all posts are delivered, so the notice's (newest) timestamp
+    // cannot move the client's sync_since past a post it has not received yet
+    if (c->extra.room.pending_ack != 0 || getUnsyncedCount(c) != 0) continue;
+    sendNotice(c, n.text);
+    n.used = false;
+  }
+}
+
+bool MyMesh::sendNotice(ClientInfo* client, const char* text) {
+  uint8_t data[MAX_PACKET_PAYLOAD];
+  int len = 0;
+  uint32_t ts = getRTCClock()->getCurrentTimeUnique();   // later posts get strictly larger timestamps
+  memcpy(&data[len], &ts, 4); len += 4;
+  uint8_t attempt;
+  getRNG()->random(&attempt, 1);
+  data[len++] = (TXT_TYPE_SIGNED_PLAIN << 2) | (attempt & 3);   // same format as a normal room push
+  memcpy(&data[len], self_id.pub_key, 4); len += 4;              // author: the room itself
+  int tl = strlen(text);
+  if (tl > MAX_POST_TEXT_LEN) tl = MAX_POST_TEXT_LEN;
+  memcpy(&data[len], text, tl); len += tl;
+
+  uint32_t ack;
+  mesh::Utils::sha256((uint8_t *)&ack, 4, data, len, client->id.pub_key, PUB_KEY_SIZE);
+  _notice_acks[_notice_ack_idx] = ack;
+  _notice_ack_idx = (_notice_ack_idx + 1) % 4;
+
+  auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, data, len);
+  if (!pkt) return false;
+  if (client->out_path_len == OUT_PATH_UNKNOWN) {
+    sendFloodScoped(default_scope, pkt, 0, _prefs.path_hash_mode + 1);
+  } else {
+    sendDirect(pkt, client->out_path, client->out_path_len);
+  }
   return true;
 }
 #endif

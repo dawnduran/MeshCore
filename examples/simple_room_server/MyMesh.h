@@ -141,6 +141,12 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool handleMemberCommand(char* command, char* reply);
   void exportPosts(Print& out, char fmt);
   void printMemberLine(Print& out, MemberRecord* m);
+  // private replies to chat commands (/help, /name, /passwd, /whoami): sent only to the sender,
+  // and only once that client is fully synced, so its sync_since can never skip unsynced posts
+  struct PendingNotice { bool used; uint8_t pub_key[PUB_KEY_SIZE]; char text[MAX_POST_TEXT_LEN + 1]; unsigned long not_before; };
+  PendingNotice _notices[4];
+  uint32_t _notice_acks[4];
+  uint8_t _notice_ack_idx;
 #endif
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
@@ -198,6 +204,13 @@ protected:
   void onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len) override;
   bool onPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
   void onAckRecv(mesh::Packet* packet, uint32_t ack_crc) override;
+#if ROOM_MEMBERS_ACTIVE
+  void onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp, const uint8_t* app_data, size_t app_data_len) override;
+  bool handleMemberChatCommand(ClientInfo* client, const char* text);
+  void queueNotice(const uint8_t* pub_key, const char* text);
+  void processNotices();
+  bool sendNotice(ClientInfo* client, const char* text);
+#endif
 
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
