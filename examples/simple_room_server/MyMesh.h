@@ -97,6 +97,7 @@ struct PostInfo {
   #define ROOM_RPT_ID_ACTIVE 1
   #include "../simple_repeater/RateLimiter.h"
   #define RPT_ADVERT_GAP_MILLIS  2000   // repeater advert follows the room advert after 2 s
+  #define RPT_MAX_CLIENTS  4
 #endif
 #ifndef ROOM_MAX_NEIGHBOURS
   #define ROOM_MAX_NEIGHBOURS  50
@@ -203,6 +204,20 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   void sendRepeaterAdvert(bool flood, uint32_t delay_millis);
   void sendNodeDiscoverReq();
   const char* repeaterName(char* buf);
+  // custom.6 (R2): remote admin via the repeater contact (repeater login/requests/CLI, like simple_repeater)
+  ClientInfo _rpt_clients[RPT_MAX_CLIENTS];   // logged-in sessions on the repeater identity (RAM only)
+  mesh::Identity _room_pub;                   // room public key (forward hash while the identities are swapped)
+  bool _as_rpt;                               // true while a packet addressed to the repeater identity is processed
+  mesh::LocalIdentity _room_saved;            // room identity, kept here while self_id is the repeater's
+  RateLimiter _anon_limiter;
+  bool isForRepeater(const mesh::Packet* pkt) const;
+  ClientInfo* rptGetClient(const uint8_t* pub_key);
+  ClientInfo* rptPutClient(const mesh::Identity& id);
+  void rptOnAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, const mesh::Identity& sender, uint8_t* data, size_t len);
+  void rptOnPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len);
+  int  rptHandleRequest(ClientInfo* sender, uint32_t sender_timestamp, uint8_t* payload, size_t payload_len);
+  void rptSendReply(mesh::Packet* packet, ClientInfo* client, const mesh::Identity& to, const uint8_t* secret,
+                    uint8_t type, const uint8_t* data, int len, uint32_t delay, const uint8_t* path, int8_t path_len);
 #endif
 #if ROOM_REPEATER_ACTIVE
   RoomNeighbour _neighbours[ROOM_MAX_NEIGHBOURS];
@@ -283,8 +298,9 @@ protected:
 #if ROOM_RPT_ID_ACTIVE
   const mesh::Identity& getForwardIdentity() const override { return _rpt_ok ? (const mesh::Identity&)_rpt_id : (const mesh::Identity&)self_id; }
   bool isForwardHashMatch(const uint8_t* hash, uint8_t len) const override {
-    // repeater hash; the room hash is still accepted for direct paths learned before custom.5
-    return (_rpt_ok && _rpt_id.isHashMatch(hash, len)) || self_id.isHashMatch(hash, len);
+    // repeater hash, or (paths learned before custom.5) the room hash
+    if (!_rpt_ok) return self_id.isHashMatch(hash, len);
+    return _rpt_id.isHashMatch(hash, len) || _room_pub.isHashMatch(hash, len);
   }
   void onControlDataRecv(mesh::Packet* packet) override;
 #endif
@@ -350,7 +366,7 @@ public:
   void setCliOutput(Print* out) { _cli_out = out; }
   void writeStatusJson(Print& out);         // custom.4b: status for the web interface
 #if ROOM_RPT_ID_ACTIVE
-  void setRepeaterIdentity(const mesh::LocalIdentity& id, bool ok) { _rpt_id = id; _rpt_ok = ok; }
+  void setRepeaterIdentity(const mesh::LocalIdentity& id, bool ok) { _rpt_id = id; _rpt_ok = ok; _room_pub = mesh::Identity(self_id.pub_key); }
   bool hasRepeaterIdentity() const { return _rpt_ok; }
 #endif
 #if ROOM_MEMBERS_ACTIVE

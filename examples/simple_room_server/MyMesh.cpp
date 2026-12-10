@@ -661,6 +661,269 @@ void MyMesh::sendNodeDiscoverReq() {
   if (pkt) sendZeroHop(pkt);
 }
 #endif
+#if ROOM_RPT_ID_ACTIVE
+// ---------------- custom.6 (R2): remote admin via the repeater contact ----------------
+// Packets whose destination hash is the repeater's are processed with self_id temporarily set to the
+// repeater identity (decrypt, reply src hash), and routed to the rpt* handlers below. The room identity
+// itself is never modified (it is restored right after the call).
+
+#define RPT_REQ_TYPE_GET_STATUS      0x01
+#define RPT_REQ_TYPE_GET_OWNER_INFO  0x07
+#define RPT_ANON_REQ_TYPE_REGIONS    0x01
+#define RPT_ANON_REQ_TYPE_OWNER      0x02
+#define RPT_ANON_REQ_TYPE_BASIC      0x03
+#define RPT_CLI_REPLY_DELAY_MILLIS   600
+
+struct RptStats {   // same layout as simple_repeater's RepeaterStats
+  uint16_t batt_milli_volts;
+  uint16_t curr_tx_queue_len;
+  int16_t  noise_floor;
+  int16_t  last_rssi;
+  uint32_t n_packets_recv;
+  uint32_t n_packets_sent;
+  uint32_t total_air_time_secs;
+  uint32_t total_up_time_secs;
+  uint32_t n_sent_flood, n_sent_direct;
+  uint32_t n_recv_flood, n_recv_direct;
+  uint16_t err_events;
+  int16_t  last_snr;
+  uint16_t n_direct_dups, n_flood_dups;
+  uint32_t total_rx_air_time_secs;
+  uint32_t n_recv_errors;
+};
+
+bool MyMesh::isForRepeater(const mesh::Packet* pkt) const {
+  if (!_rpt_ok || pkt->payload_len < 2) return false;
+  switch (pkt->getPayloadType()) {
+    case PAYLOAD_TYPE_PATH: case PAYLOAD_TYPE_REQ: case PAYLOAD_TYPE_RESPONSE:
+    case PAYLOAD_TYPE_TXT_MSG: case PAYLOAD_TYPE_ANON_REQ:
+      // 1-byte dest hash; it always differs from the room's (guaranteed when the key was created)
+      return _rpt_id.isHashMatch(&pkt->payload[0]) && !_room_pub.isHashMatch(&pkt->payload[0]);
+    default:
+      return false;
+  }
+}
+
+ClientInfo* MyMesh::rptGetClient(const uint8_t* pub_key) {
+  for (int i = 0; i < RPT_MAX_CLIENTS; i++) {
+    if (_rpt_clients[i].permissions != 0xFF && _rpt_clients[i].id.matches(pub_key)) return &_rpt_clients[i];
+  }
+  return NULL;
+}
+
+ClientInfo* MyMesh::rptPutClient(const mesh::Identity& id) {
+  ClientInfo* c = rptGetClient(id.pub_key);
+  if (c) return c;
+  ClientInfo* oldest = &_rpt_clients[0];
+  for (int i = 0; i < RPT_MAX_CLIENTS; i++) {
+    if (_rpt_clients[i].permissions == 0xFF) { oldest = &_rpt_clients[i]; break; }   // free slot
+    if (_rpt_clients[i].last_activity < oldest->last_activity) oldest = &_rpt_clients[i];
+  }
+  memset(oldest, 0, sizeof(ClientInfo));
+  oldest->id = id;
+  oldest->out_path_len = OUT_PATH_UNKNOWN;
+  return oldest;
+}
+
+// sends 'data' as RESPONSE / TXT_MSG: flood requests get a path-return, otherwise direct (supplied path or out_path) or flood
+void MyMesh::rptSendReply(mesh::Packet* packet, ClientInfo* client, const mesh::Identity& to, const uint8_t* secret,
+                          uint8_t type, const uint8_t* data, int len, uint32_t delay, const uint8_t* path, int8_t path_len) {
+  if (packet->isRouteFlood() && type == PAYLOAD_TYPE_RESPONSE && path == NULL) {
+    mesh::Packet* p = createPathReturn(to, secret, packet->path, packet->path_len, PAYLOAD_TYPE_RESPONSE, data, len);
+    if (p) sendFloodReply(p, delay, packet->getPathHashSize());
+    return;
+  }
+  mesh::Packet* reply = createDatagram(type, to, secret, data, len);
+  if (reply == NULL) return;
+  if (path != NULL) {
+    sendDirect(reply, path, path_len, delay);
+  } else if (client && client->out_path_len != OUT_PATH_UNKNOWN) {
+    sendDirect(reply, client->out_path, client->out_path_len, delay);
+  } else {
+    sendFloodReply(reply, delay, packet->getPathHashSize());
+  }
+}
+
+void MyMesh::rptOnAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, const mesh::Identity& sender,
+                               uint8_t* data, size_t len) {
+  if (packet->getPayloadType() != PAYLOAD_TYPE_ANON_REQ || len < 5) return;
+  uint32_t timestamp;
+  memcpy(&timestamp, data, 4);
+  data[len] = 0;
+#if ROOM_MEMBERS_ACTIVE
+  MemberRecord* member = _members.find(sender.pub_key);
+  if (member && (member->flags & MF_BLOCKED)) return;   // blocked members get no answer (like a wrong password)
+#endif
+  uint8_t rpath[MAX_PATH_SIZE];
+  uint8_t rpath_len = 0xFF;
+  int reply_len = 0;
+  ClientInfo* client = NULL;
+  uint32_t now = getRTCClock()->getCurrentTime();
+
+  if (data[4] == 0 || data[4] >= ' ') {   // login (password)
+    const char* pw = (const char*)&data[4];
+    uint8_t perms;
+    if (pw[0] == 0 && (client = rptGetClient(sender.pub_key)) != NULL) {
+      perms = client->permissions;          // blank password: already logged in (this boot)
+    } else if (strcmp(pw, _prefs.password) == 0) {
+      perms = PERM_ACL_ADMIN;
+    } else if (pw[0] != 0 && (strcmp(pw, _prefs.guest_password) == 0
+               || (_prefs.ro_password[0] && strcmp(pw, _prefs.ro_password) == 0))) {
+      perms = PERM_ACL_GUEST;               // status / telemetry / neighbours only
+    } else {
+      return;   // wrong password: no answer
+    }
+    if (client == NULL) client = rptPutClient(sender);
+    if (timestamp <= client->last_timestamp) return;   // replay
+    client->last_timestamp = timestamp;
+    client->permissions = perms;
+    memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
+    client->last_activity = now;
+    if (packet->isRouteFlood()) client->out_path_len = OUT_PATH_UNKNOWN;
+
+    uint32_t t = getRTCClock()->getCurrentTimeUnique();
+    memcpy(reply_data, &t, 4);
+    reply_data[4] = RESP_SERVER_LOGIN_OK;
+    reply_data[5] = 0;
+    reply_data[6] = client->isAdmin() ? 1 : 0;
+    reply_data[7] = client->permissions;
+    getRNG()->random(&reply_data[8], 4);
+    reply_data[12] = 2;   // FIRMWARE_VER_LEVEL of simple_repeater v1.19.0 (owner info request supported)
+    reply_len = 13;
+  } else if (packet->isRouteDirect() && len >= 6
+             && (data[4] == RPT_ANON_REQ_TYPE_REGIONS || data[4] == RPT_ANON_REQ_TYPE_OWNER || data[4] == RPT_ANON_REQ_TYPE_BASIC)) {
+    if (!_anon_limiter.allow(now)) return;
+    rpath_len = data[5];
+    if (!mesh::Packet::isValidPathLen(rpath_len)) return;
+    mesh::Packet::writePath(rpath, &data[6], rpath_len);
+    memcpy(reply_data, &timestamp, 4);
+    memcpy(&reply_data[4], &now, 4);
+    if (data[4] == RPT_ANON_REQ_TYPE_REGIONS) {
+      reply_len = 8 + region_map.exportNamesTo((char*)&reply_data[8], sizeof(reply_data) - 12, REGION_DENY_FLOOD);
+    } else if (data[4] == RPT_ANON_REQ_TYPE_OWNER) {
+      char nm[32];
+      snprintf((char*)&reply_data[8], sizeof(reply_data) - 8, "%s\n%s", repeaterName(nm), _prefs.owner_info);
+      reply_len = 8 + strlen((char*)&reply_data[8]);
+    } else {
+      reply_data[8] = _prefs.disable_fwd ? 0x80 : 0;   // features: bit 7 = repeater disabled
+      reply_len = 9;
+    }
+  } else {
+    return;
+  }
+  client = rptGetClient(sender.pub_key);
+  rptSendReply(packet, client, sender, secret, PAYLOAD_TYPE_RESPONSE, reply_data, reply_len, SERVER_RESPONSE_DELAY,
+               rpath_len != 0xFF ? rpath : NULL, rpath_len);
+}
+
+int MyMesh::rptHandleRequest(ClientInfo* sender, uint32_t sender_timestamp, uint8_t* payload, size_t payload_len) {
+  memcpy(reply_data, &sender_timestamp, 4);
+  if (payload_len < 1) return 0;
+  if (payload[0] == RPT_REQ_TYPE_GET_STATUS) {
+    RptStats stats;
+    stats.batt_milli_volts = board.getBattMilliVolts();
+    stats.curr_tx_queue_len = _mgr->getOutboundTotal();
+    stats.noise_floor = (int16_t)_radio->getNoiseFloor();
+    stats.last_rssi = (int16_t)radio_driver.getLastRSSI();
+    stats.n_packets_recv = radio_driver.getPacketsRecv();
+    stats.n_packets_sent = radio_driver.getPacketsSent();
+    stats.total_air_time_secs = getTotalAirTime() / 1000;
+    stats.total_up_time_secs = uptime_millis / 1000;
+    stats.n_sent_flood = getNumSentFlood();
+    stats.n_sent_direct = getNumSentDirect();
+    stats.n_recv_flood = getNumRecvFlood();
+    stats.n_recv_direct = getNumRecvDirect();
+    stats.err_events = _err_flags;
+    stats.last_snr = (int16_t)(radio_driver.getLastSNR() * 4);
+    stats.n_direct_dups = std::min<uint32_t>(((SimpleMeshTables *)getTables())->getNumDirectDups(), 0xFFFF);
+    stats.n_flood_dups = std::min<uint32_t>(((SimpleMeshTables *)getTables())->getNumFloodDups(), 0xFFFF);
+    stats.total_rx_air_time_secs = getReceiveAirTime() / 1000;
+    stats.n_recv_errors = radio_driver.getPacketsRecvErrors();
+    memcpy(&reply_data[4], &stats, sizeof(stats));
+    return 4 + sizeof(stats);
+  }
+  if (payload[0] == REQ_TYPE_GET_TELEMETRY_DATA || payload[0] == REQ_TYPE_GET_ACCESS_LIST) {
+    return handleRequest(sender, sender_timestamp, payload, payload_len);   // same as the room
+  }
+  if (payload[0] == REQ_TYPE_GET_NEIGHBOURS) {
+    return handleNeighboursReq(payload, payload_len);
+  }
+  if (payload[0] == RPT_REQ_TYPE_GET_OWNER_INFO) {
+    char nm[32];
+    snprintf((char*)&reply_data[4], sizeof(reply_data) - 4, "%s\n%s\n%s", FIRMWARE_VERSION, repeaterName(nm), _prefs.owner_info);
+    return 4 + strlen((char*)&reply_data[4]);
+  }
+  return 0;
+}
+
+void MyMesh::rptOnPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret,
+                               uint8_t* data, size_t len) {
+  int i = matching_peer_indexes[sender_idx];
+  if (i < 0 || i >= RPT_MAX_CLIENTS) return;
+  ClientInfo* client = &_rpt_clients[i];
+  uint32_t now = getRTCClock()->getCurrentTime();
+
+  if (type == PAYLOAD_TYPE_REQ && len >= 5) {
+    uint32_t ts;
+    memcpy(&ts, data, 4);
+    if (ts <= client->last_req_timestamp) return;   // replay
+    int reply_len = rptHandleRequest(client, ts, &data[4], len - 4);
+    if (reply_len == 0) return;
+    client->last_req_timestamp = ts;
+    client->last_activity = now;
+    rptSendReply(packet, client, client->id, secret, PAYLOAD_TYPE_RESPONSE, reply_data, reply_len, SERVER_RESPONSE_DELAY, NULL, 0);
+  } else if (type == PAYLOAD_TYPE_TXT_MSG && len > 5 && client->isAdmin()) {   // CLI command
+    uint32_t sender_timestamp;
+    memcpy(&sender_timestamp, data, 4);
+    uint8_t flags = data[4] >> 2;
+    if (!(flags == TXT_TYPE_PLAIN || flags == TXT_TYPE_CLI_DATA || flags == TXT_TYPE_CLI_COMMAND)) return;
+    if (!mesh::isValidUtf8TextAndPadding(&data[5], len - 5)) { _err_flags |= ERR_EVENT_DIAG1; return; }
+    if (_reply_echo.matches(data, 5 + strnlen((const char*)&data[5], len - 5))) return;
+    if (sender_timestamp < client->last_timestamp) return;   // replay
+    bool is_retry = sender_timestamp == client->last_timestamp;
+    client->last_timestamp = sender_timestamp;
+    client->last_activity = now;
+    data[len] = 0;
+
+    if (flags == TXT_TYPE_PLAIN) {   // legacy CLI: send ACK
+      uint32_t ack_hash;
+      mesh::Utils::sha256((uint8_t*)&ack_hash, 4, data, 5 + strlen((char*)&data[5]), client->id.pub_key, PUB_KEY_SIZE);
+      mesh::Packet* ack = createAck(ack_hash);
+      if (ack) {
+        if (client->out_path_len == OUT_PATH_UNKNOWN) sendFloodReply(ack, TXT_ACK_DELAY, packet->getPathHashSize());
+        else sendDirect(ack, client->out_path, client->out_path_len, TXT_ACK_DELAY);
+      }
+    }
+    uint8_t temp[169];
+    char* command = (char*)&data[5];
+    char* reply = (char*)&temp[5];
+    reply[0] = 0;
+    if (!is_retry) {
+      while (*command == ' ') command++;
+      if (strstr(command, "prv.key") != NULL) {   // would act on the ROOM identity: not via the repeater contact
+        strcpy(reply, "Err - not available via repeater (room identity)");
+      } else {
+        // the CLI runs as the room (ACL secrets, system posts, adverts use the room identity)
+        self_id = _room_saved;
+        _as_rpt = false;
+        handleCommand(sender_timestamp, command, reply);
+        _as_rpt = true;
+        self_id = _rpt_id;
+      }
+    }
+    int text_len = strlen(reply);
+    if (text_len > 0) {
+      uint32_t t = getRTCClock()->getCurrentTimeUnique();
+      if (t == sender_timestamp) t++;
+      memcpy(temp, &t, 4);
+      temp[4] = (TXT_TYPE_CLI_DATA << 2);
+      _reply_echo.note(temp, 5 + text_len);
+      rptSendReply(packet, client, client->id, secret, PAYLOAD_TYPE_TXT_MSG, temp, 5 + text_len, RPT_CLI_REPLY_DELAY_MILLIS, NULL, 0);
+    }
+  }
+}
+#endif
+
 #else
 bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   if (_prefs.disable_fwd) return false;
@@ -684,11 +947,25 @@ mesh::DispatcherAction MyMesh::onRecvPacket(mesh::Packet* pkt) {
   } else {
     recv_pkt_region = NULL;
   }
+#if ROOM_RPT_ID_ACTIVE
+  if (isForRepeater(pkt)) {   // addressed to the repeater identity: process as the repeater
+    _room_saved = self_id;
+    self_id = _rpt_id;
+    _as_rpt = true;
+    mesh::DispatcherAction a = Mesh::onRecvPacket(pkt);
+    _as_rpt = false;
+    self_id = _room_saved;
+    return a;
+  }
+#endif
   return Mesh::onRecvPacket(pkt);
 }
 
 void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const mesh::Identity &sender,
                             uint8_t *data, size_t len) {
+#if ROOM_RPT_ID_ACTIVE
+  if (_as_rpt) { rptOnAnonDataRecv(packet, secret, sender, data, len); return; }
+#endif
   if (packet->getPayloadType() == PAYLOAD_TYPE_ANON_REQ) { // received an initial request by a possible admin
                                                            // client (unknown at this stage)
     uint32_t sender_timestamp, sender_sync_since;
@@ -816,6 +1093,14 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 
 int MyMesh::searchPeersByHash(const uint8_t *hash) {
   int n = 0;
+#if ROOM_RPT_ID_ACTIVE
+  if (_as_rpt) {
+    for (int i = 0; i < RPT_MAX_CLIENTS; i++) {
+      if (_rpt_clients[i].permissions != 0xFF && _rpt_clients[i].id.isHashMatch(hash)) matching_peer_indexes[n++] = i;
+    }
+    return n;
+  }
+#endif
   for (int i = 0; i < acl.getNumClients(); i++) {
     if (acl.getClientByIdx(i)->id.isHashMatch(hash)) {
       matching_peer_indexes[n++] = i; // store the INDEXES of matching contacts (for subsequent 'peer' methods)
@@ -826,6 +1111,12 @@ int MyMesh::searchPeersByHash(const uint8_t *hash) {
 
 void MyMesh::getPeerSharedSecret(uint8_t *dest_secret, int peer_idx) {
   int i = matching_peer_indexes[peer_idx];
+#if ROOM_RPT_ID_ACTIVE
+  if (_as_rpt) {
+    if (i >= 0 && i < RPT_MAX_CLIENTS) memcpy(dest_secret, _rpt_clients[i].shared_secret, PUB_KEY_SIZE);
+    return;
+  }
+#endif
   if (i >= 0 && i < acl.getNumClients()) {
     // lookup pre-calculated shared_secret
     memcpy(dest_secret, acl.getClientByIdx(i)->shared_secret, PUB_KEY_SIZE);
@@ -836,6 +1127,9 @@ void MyMesh::getPeerSharedSecret(uint8_t *dest_secret, int peer_idx) {
 
 void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, const uint8_t *secret,
                             uint8_t *data, size_t len) {
+#if ROOM_RPT_ID_ACTIVE
+  if (_as_rpt) { rptOnPeerDataRecv(packet, type, sender_idx, secret, data, len); return; }
+#endif
   int i = matching_peer_indexes[sender_idx];
   if (i < 0 || i >= acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
     MESH_DEBUG_PRINTLN("onPeerDataRecv: invalid peer idx: %d", i);
@@ -1035,6 +1329,15 @@ bool MyMesh::onPeerPathRecv(mesh::Packet *packet, int sender_idx, const uint8_t 
                             uint8_t path_len, uint8_t extra_type, uint8_t *extra, uint8_t extra_len) {
   // TODO: prevent replay attacks
   int i = matching_peer_indexes[sender_idx];
+#if ROOM_RPT_ID_ACTIVE
+  if (_as_rpt) {
+    if (i >= 0 && i < RPT_MAX_CLIENTS) {
+      _rpt_clients[i].out_path_len = mesh::Packet::copyPath(_rpt_clients[i].out_path, path, path_len);
+      _rpt_clients[i].last_activity = getRTCClock()->getCurrentTime();
+    }
+    return false;
+  }
+#endif
 
   if (i >= 0 && i < acl.getNumClients()) { // get from our known_clients table (sender SHOULD already be known in this context)
     MESH_DEBUG_PRINTLN("PATH to client, path_len=%d", (uint32_t)path_len);
@@ -1079,6 +1382,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
       telemetry(MAX_PACKET_PAYLOAD - 4)
 #if ROOM_RPT_ID_ACTIVE
       , _discover_limiter(4, 120)    // like simple_repeater: max 4 discover responses per 2 minutes
+      , _anon_limiter(4, 180)        // like simple_repeater: max 4 anonymous requests per 3 minutes
 #endif
 {
 #if ROOM_RPT_ID_ACTIVE
@@ -1086,6 +1390,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _rpt_name[0] = 0;                  // empty = default "<node name> RPT"
   _pending_discover_tag = 0;
   _pending_discover_until = 0;
+  _as_rpt = false;
+  memset(_rpt_clients, 0, sizeof(_rpt_clients));
+  for (int i = 0; i < RPT_MAX_CLIENTS; i++) _rpt_clients[i].permissions = 0xFF;   // 0xFF = free slot
 #endif
   last_millis = 0;
   uptime_millis = 0;
