@@ -62,6 +62,9 @@ void MyMesh::storePost(const mesh::Identity &author, const char *postData) {
   MESH_DEBUG_PRINTLN("room.post: storePost idx=%d text=%s", idx, posts[idx].text);
   MESH_DEBUG_PRINTLN("room.post: timestamp=%u", posts[idx].post_timestamp);
   next_post_idx = (next_post_idx + 1) % MAX_UNSYNCED_POSTS;
+#if ROOM_PERSIST_ACTIVE
+  _next_seq++;   // written to flash from loop(), see persistPendingPosts()
+#endif
 
   next_push = futureMillis(PUSH_NOTIFY_DELAY_MILLIS);
   _num_posted++; // stats
@@ -114,7 +117,7 @@ uint8_t MyMesh::getUnsyncedCount(ClientInfo *client) {
   for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) {
     if (posts[k].post_timestamp > client->extra.room.sync_since // is new post for this Client?
         && !posts[k].author.matches(client->id)) {   // don't push posts to the author
-      count++;
+      if (count < 255) count++;   // uint8_t on the wire: saturate (MAX_UNSYNCED_POSTS may be 256)
     }
   }
   return count;
@@ -700,6 +703,13 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   next_push = 0;
   memset(posts, 0, sizeof(posts));
   _num_posted = _num_post_pushes = 0;
+#if ROOM_PERSIST_ACTIVE
+  _next_seq = _persisted_seq = 0;
+  _next_clock_save = 0;
+  _confirm_code = 0;
+  _confirm_expiry = 0;
+  _confirm_action = 0;
+#endif
 
   memset(default_scope.key, 0, sizeof(default_scope.key));
 }
@@ -712,6 +722,11 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
   acl.load(_fs, self_id);
   region_map.load(_fs);
+
+#if ROOM_PERSIST_ACTIVE
+  _post_store.begin();
+  restorePosts();
+#endif
 
   // establish default-scope
   {
@@ -985,6 +1000,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       Serial.printf("\n");
     }
     reply[0] = 0;
+#if ROOM_PERSIST_ACTIVE
+  } else if (handleStoreCommand(command, reply)) {
+    // custom.1 store commands (room.store / room.show / room.dump / room.clear / room.format)
+#endif
   } else if (strncmp(command, "room.post", 9) == 0) {
     char* msg = command + 9;
     while (*msg == ' ') msg++;
@@ -1077,6 +1096,10 @@ void MyMesh::loop() {
     MESH_DEBUG_PRINTLN("Radio params restored");
   }
 
+#if ROOM_PERSIST_ACTIVE
+  persistPendingPosts();
+#endif
+
   // is pending dirty contacts write needed?
   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
     acl.save(_fs, MyMesh::saveFilter);
@@ -1090,3 +1113,155 @@ void MyMesh::loop() {
   uptime_millis += now - last_millis;
   last_millis = now;
 }
+
+#if ROOM_PERSIST_ACTIVE
+/* ---------------- custom.1: persistent post ring ---------------- */
+
+#ifndef ROOM_CLOCK_SAVE_MILLIS
+  #define ROOM_CLOCK_SAVE_MILLIS   (60UL * 60UL * 1000UL)   // clock checkpoint every hour
+#endif
+#define CONFIRM_TIMEOUT_MILLIS     60000
+#define CONFIRM_CLEAR              1
+#define CONFIRM_FORMAT             2
+
+void MyMesh::onRecoverPost(void* ctx, uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text) {
+  MyMesh* self = (MyMesh*)ctx;
+  PostInfo& p = self->posts[seq % MAX_UNSYNCED_POSTS];
+  p.author = mesh::Identity(author);
+  StrHelper::strncpy(p.text, text, MAX_POST_TEXT_LEN);   // same limit as storePost()
+  p.post_timestamp = timestamp;
+}
+
+void MyMesh::restorePosts() {
+  uint32_t next_seq = 0, max_ts = 0;
+  int n = _post_store.recover(onRecoverPost, this, MAX_UNSYNCED_POSTS, &next_seq, &max_ts);
+  _next_seq = _persisted_seq = next_seq;
+  next_post_idx = next_seq % MAX_UNSYNCED_POSTS;
+
+  // Without a battery-backed RTC the clock restarts at a fixed 2024 date after power loss.
+  // Posts must keep strictly increasing timestamps, otherwise clients (whose sync_since is in
+  // OUR clock) would never receive new posts. So never let the clock start behind the newest
+  // stored post or the last clock checkpoint. The clock is only moved forward, never back.
+  uint32_t floor_ts = max_ts, ck;
+  if (_post_store.loadClock(&ck) && ck > floor_ts) floor_ts = ck;
+  if (floor_ts > 0 && getRTCClock()->getCurrentTime() <= floor_ts) {
+    getRTCClock()->setCurrentTime(floor_ts + 1);
+  }
+  if (n > 0) next_push = futureMillis(PUSH_NOTIFY_DELAY_MILLIS);
+  _next_clock_save = futureMillis(ROOM_CLOCK_SAVE_MILLIS);
+  Serial.printf("room.store: %s, restored %d posts, next_seq=%u\n", _post_store.getStateName(), n, next_seq);
+}
+
+void MyMesh::persistPendingPosts() {
+  if (_post_store.getState() != PostStore::ST_OK) return;
+
+  if (_persisted_seq != _next_seq) {   // at most one flash write per loop() pass
+    if (_next_seq - _persisted_seq > MAX_UNSYNCED_POSTS) {
+      _persisted_seq = _next_seq - MAX_UNSYNCED_POSTS;   // older ones are no longer in RAM
+    }
+    PostInfo& p = posts[_persisted_seq % MAX_UNSYNCED_POSTS];
+    if (p.post_timestamp != 0) {   // skip cleared slots
+      _post_store.append(_persisted_seq, p.post_timestamp, p.author.pub_key, p.text);
+    }
+    _persisted_seq++;
+  } else if (millisHasNowPassed(_next_clock_save)) {
+    _post_store.saveClock(getRTCClock()->getCurrentTime());
+    _next_clock_save = futureMillis(ROOM_CLOCK_SAVE_MILLIS);
+  }
+}
+
+bool MyMesh::handleStoreCommand(char* command, char* reply) {
+  if (strcmp(command, "room.store") == 0) {
+    int used = 0;
+    for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) if (posts[k].post_timestamp) used++;
+    uint32_t fs_used, fs_total;
+    _post_store.getUsage(&fs_used, &fs_total);
+    const PostStore::Stats& st = _post_store.getStats();
+    snprintf(reply, 150, "store=%s posts=%d/%d seq=%u pend=%u rec=%u crc=%u stale=%u wr=%u werr=%u fs=%u/%uB",
+             _post_store.getStateName(), used, MAX_UNSYNCED_POSTS, _next_seq, _next_seq - _persisted_seq,
+             st.recovered, st.crc_errors, st.stale, st.writes, st.write_errors, fs_used, fs_total);
+    return true;
+  }
+  if (strncmp(command, "room.show", 9) == 0 && (command[9] == 0 || command[9] == ' ')) {
+    int n = (command[9] == ' ') ? atoi(&command[10]) : 1;   // 1 = newest
+    if (n < 1 || n > MAX_UNSYNCED_POSTS) { strcpy(reply, "ERR: room.show <1..256>, 1 = newest"); return true; }
+    int idx = next_post_idx, found = 0;
+    for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) {
+      idx = (idx + MAX_UNSYNCED_POSTS - 1) % MAX_UNSYNCED_POSTS;
+      if (posts[idx].post_timestamp == 0) continue;
+      if (++found == n) {
+        DateTime dt(posts[idx].post_timestamp);
+        const uint8_t* a = posts[idx].author.pub_key;
+        snprintf(reply, 150, "%02d.%02d.%d %02d:%02d %02X%02X%02X%02X: %s", dt.day(), dt.month(), dt.year(),
+                 dt.hour(), dt.minute(), a[0], a[1], a[2], a[3], posts[idx].text);
+        return true;
+      }
+    }
+    sprintf(reply, "ERR: only %d posts", found);
+    return true;
+  }
+  if (strcmp(command, "room.dump") == 0) {   // output goes to USB serial only
+    int idx = next_post_idx, count = 0;
+    for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) {
+      PostInfo& p = posts[idx];
+      if (p.post_timestamp) {
+        DateTime dt(p.post_timestamp);
+        Serial.printf("%u;%04d-%02d-%02d %02d:%02d:%02d;", p.post_timestamp, dt.year(), dt.month(), dt.day(),
+                      dt.hour(), dt.minute(), dt.second());
+        mesh::Utils::printHex(Serial, p.author.pub_key, PUB_KEY_SIZE);
+        Serial.printf(";%s\n", p.text);
+        count++;
+      }
+      idx = (idx + 1) % MAX_UNSYNCED_POSTS;
+    }
+    sprintf(reply, "OK - %d posts dumped to USB serial", count);
+    return true;
+  }
+
+  // destructive commands: two-step with a one-time code
+  uint8_t action = 0;
+  const char* arg = NULL;
+  if (strncmp(command, "room.clear", 10) == 0 && (command[10] == 0 || command[10] == ' ')) {
+    action = CONFIRM_CLEAR; arg = &command[10];
+  } else if (strncmp(command, "room.format", 11) == 0 && (command[11] == 0 || command[11] == ' ')) {
+    action = CONFIRM_FORMAT; arg = &command[11];
+  }
+  if (action == 0) return false;
+
+  while (*arg == ' ') arg++;
+  if (*arg == 0) {
+    uint8_t rnd[2];
+    getRNG()->random(rnd, 2);
+    _confirm_code = 1000 + ((rnd[0] << 8) | rnd[1]) % 9000;
+    _confirm_action = action;
+    _confirm_expiry = futureMillis(CONFIRM_TIMEOUT_MILLIS);
+    if (action == CONFIRM_CLEAR) {
+      sprintf(reply, "WARN: deletes ALL stored posts (RAM+flash). Confirm in 60s: room.clear %u", _confirm_code);
+    } else {
+      sprintf(reply, "WARN: erases post store region 0xD4000-0xED000 (not config/identity). Confirm in 60s: room.format %u", _confirm_code);
+    }
+    return true;
+  }
+  bool valid = _confirm_code != 0 && _confirm_action == action && !millisHasNowPassed(_confirm_expiry)
+               && (uint32_t)atoi(arg) == _confirm_code;
+  _confirm_code = 0;   // single use, also on failure
+  if (!valid) { strcpy(reply, "ERR: wrong or expired code, nothing changed"); return true; }
+
+  if (action == CONFIRM_CLEAR) {
+    bool ok = _post_store.getState() != PostStore::ST_OK || _post_store.removeAllPosts();
+    memset(posts, 0, sizeof(posts));
+    _persisted_seq = _next_seq;
+    strcpy(reply, ok ? "OK - all posts deleted" : "ERR: RAM cleared, flash delete incomplete");
+  } else {
+    if (_post_store.formatRegion()) {
+      // write the posts still held in RAM back to the fresh store
+      _persisted_seq = (_next_seq > MAX_UNSYNCED_POSTS) ? _next_seq - MAX_UNSYNCED_POSTS : 0;
+      _post_store.saveClock(getRTCClock()->getCurrentTime());
+      strcpy(reply, "OK - post store formatted, RAM posts are being re-written");
+    } else {
+      strcpy(reply, "ERR: format failed");
+    }
+  }
+  return true;
+}
+#endif

@@ -25,6 +25,7 @@
 #include <helpers/RoutingPolicy.h>
 #include <RTClib.h>
 #include <target.h>
+#include "PostStore.h"
 
 /* ------------------------------ Config -------------------------------- */
 
@@ -109,6 +110,20 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   int next_post_idx;
   PostInfo posts[MAX_UNSYNCED_POSTS];   // cyclic queue
   CayenneLPP telemetry;
+#if ROOM_PERSIST_ACTIVE
+  // custom.1: persistent post ring
+  PostStore _post_store;
+  uint32_t _next_seq;          // sequence number for the next post (== total posts ever stored)
+  uint32_t _persisted_seq;     // all posts with seq < this have been handed to the store
+  unsigned long _next_clock_save;
+  uint32_t _confirm_code;      // one-time code for destructive store commands
+  unsigned long _confirm_expiry;
+  uint8_t _confirm_action;
+  static void onRecoverPost(void* ctx, uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text);
+  void restorePosts();
+  void persistPendingPosts();
+  bool handleStoreCommand(char* command, char* reply);
+#endif
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
   TransportKey default_scope;
