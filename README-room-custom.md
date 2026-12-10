@@ -1,0 +1,59 @@
+# Room server custom firmware (MeshCore v1.19.0, RAK4631)
+
+Unofficial extension of the MeshCore **room server** for the RAK4631 (nRF52840, SX1262), optionally with the
+RAK13800 Ethernet module (W5100S). Based on tag `room-server-v1.19.0`. All changes are in
+`examples/simple_room_server`, a few helpers in `src/helpers`, two small virtual hooks in `src/Mesh.h/.cpp`
+(default behaviour unchanged for all other firmwares) and two build environments in `variants/rak4631/platformio.ini`.
+
+> Use at your own risk. This is not an official MeshCore release. Back up your device before flashing.
+
+## Build environments
+
+| Environment | Content |
+|---|---|
+| `RAK_4631_room_server_ethernet_custom` | everything below, incl. Ethernet CLI and web interface |
+| `RAK_4631_room_server_custom` | the same without Ethernet |
+
+Both use the `*_extrafs` linker script: the application ends below 0xD4000, posts and settings live in a separate
+LittleFS at 0xD4000–0xED000. The internal file system (identity, prefs, ACL) is untouched.
+
+```
+pio run -e RAK_4631_room_server_ethernet_custom -t create_uf2
+```
+
+## Features
+
+**Posts (custom.1)**
+- 256 posts stored persistently (ring store, written before the ACK), survive reboots and reflashes.
+- `room.store`, `room.show <n>`, `room.dump`; destructive `room.clear` / `room.format` need a confirmation.
+
+**Members (custom.2)**
+- Member register with alias, device name, role, own password (salted SHA-256), blocking, "room password not accepted".
+- `member.list|show|add|alias|role|block|unblock|passwd|shared|remove`, export as CSV/JSON/text.
+- Chat commands for members: `/help`, `/name`, `/passwd`, `/whoami` (private replies), admin `/resetpass`.
+
+**Repeater (custom.3, custom.5, custom.6)**
+- Forwards packets like `simple_repeater` (flood/direct, region check, loop detection, hop limits, neighbours).
+- Own second identity for the repeater (`/_rptr.id`, created on first boot; the room identity is never changed):
+  REPEATER adverts, forwarding hash, node discovery (`discover.neighbors`), shown as a repeater in the apps.
+- Remote admin via the repeater contact: login, status (RepeaterStats), neighbours, telemetry, owner info,
+  anonymous regions/owner/basic requests, CLI (commands on `prv.key` are refused there).
+- `set repeat on|off`, `room.repeat`, `repeater.info`, `get/set repeater.name`, `get repeater.key`, `repeater.advert`.
+
+**Battery and clock (custom.3)**
+- Battery warning posted to all members below 50 % and below 30 % (3.30 V = empty), `room.batt [warn on|off|test]`.
+- An admin login moves a lagging clock forward (never back).
+
+**Ethernet (custom.4, RAK13800)**
+- Telnet CLI with admin login, static IP or DHCP (`eth.ip`, `eth.dhcp`, `eth.config`, `eth.status`), NTP (`ntp.*`).
+- Web interface (HTTP, LAN only): status, posts, members, settings for room server, radio and repeater, console,
+  export. Login with the admin password, sessions with CSRF protection. There is no HTTPS: do not expose it to the internet.
+
+**Diagnosis (custom.6c)**
+- `room.logins`: the last 8 login attempts incl. refused ones (key prefix, age, result, route, hops, SNR).
+
+## Notes
+
+- After flashing, clients have to log in to the room again.
+- Changing radio parameters takes effect after a reboot. Wrong values disconnect the device from the mesh.
+- Resource use (Ethernet build): RAM about 102.5 KB, flash about 566 KB of 712 KB.
