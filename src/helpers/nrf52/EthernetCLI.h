@@ -297,7 +297,7 @@ static void ethernet_check_client() {
     ethernet_client.println(ETHERNET_CLI_BANNER);
 #ifdef ETHERNET_CLI_LOGIN
     ethernet_authed = false;
-    ethernet_fail_count = 0;
+    // failure counter is NOT reset per connection (reconnecting must not bypass the lock)
     ethernet_last_activity = millis();
     ethernet_client.println("Login required: login <admin password>");
 #endif
@@ -364,31 +364,46 @@ static void ethernet_send_reply(const char* reply) {
 }
 
 #ifdef ETHERNET_CLI_LOGIN
+// Shared by telnet and web (one failure counter / lock for both).
+// Returns 1 = ok, 0 = wrong password, -1 = now locked or still locked. 'reply' gets an English error text.
+static int ethernet_login_attempt(const char* pw, char* reply) {
+  if (ethernet_is_locked()) {
+    sprintf(reply, "ERR - too many failed logins, try again in %lu s", (unsigned long)((ethernet_lock_until - millis()) / 1000 + 1));
+    return -1;
+  }
+  if (ethernet_pw_check && ethernet_pw_check(pw)) {
+    ethernet_fail_count = 0;
+    ethernet_lock_ms = ETHERNET_LOCK_MIN_MS;
+    reply[0] = 0;
+    Serial.println("ETH: login OK");
+    return 1;
+  }
+  ethernet_fail_count++;
+  Serial.println("ETH: login FAILED");
+  if (ethernet_fail_count >= ETHERNET_MAX_FAILS) {
+    ethernet_fail_count = 0;
+    ethernet_lock_until = millis() + ethernet_lock_ms;
+    if (ethernet_lock_until == 0) ethernet_lock_until = 1;
+    sprintf(reply, "ERR - login failed, locked for %lu s", ethernet_lock_ms / 1000);
+    ethernet_lock_ms = ethernet_lock_ms * 2 > ETHERNET_LOCK_MAX_MS ? ETHERNET_LOCK_MAX_MS : ethernet_lock_ms * 2;
+    return -1;
+  }
+  strcpy(reply, "ERR - login failed");
+  return 0;
+}
+
 // Call for every complete Ethernet command line BEFORE any other handler.
 // Returns true if the line was consumed here (login/logout/blocked), with 'reply' filled in.
 static bool ethernet_gate_command(const char* command, char* reply) {
   ethernet_last_activity = millis();
   if (!ethernet_authed) {
     if (strncmp(command, "login ", 6) == 0) {
-      if (ethernet_pw_check && ethernet_pw_check(&command[6])) {
+      int r = ethernet_login_attempt(&command[6], reply);
+      if (r > 0) {
         ethernet_authed = true;
-        ethernet_fail_count = 0;
-        ethernet_lock_ms = ETHERNET_LOCK_MIN_MS;
         strcpy(reply, "OK - logged in");
-        Serial.println("ETH: login OK");
-      } else {
-        ethernet_fail_count++;
-        Serial.println("ETH: login FAILED");
-        if (ethernet_fail_count >= ETHERNET_MAX_FAILS) {
-          ethernet_fail_count = 0;
-          ethernet_lock_until = millis() + ethernet_lock_ms;
-          if (ethernet_lock_until == 0) ethernet_lock_until = 1;
-          sprintf(reply, "ERR - login failed, locked for %lu s", ethernet_lock_ms / 1000);
-          ethernet_lock_ms = ethernet_lock_ms * 2 > ETHERNET_LOCK_MAX_MS ? ETHERNET_LOCK_MAX_MS : ethernet_lock_ms * 2;
-          ethernet_close_pending = true;
-        } else {
-          strcpy(reply, "ERR - login failed");
-        }
+      } else if (r < 0) {
+        ethernet_close_pending = true;
       }
     } else {
       strcpy(reply, "ERR - login required: login <admin password>");

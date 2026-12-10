@@ -6,6 +6,9 @@
 #ifdef ETHERNET_ENABLED
   #define ETHERNET_CLI_BANNER "MeshCore Room Server CLI"
   #include <helpers/nrf52/EthernetCLI.h>
+  #ifdef ETHERNET_WEB
+    #include <helpers/nrf52/EthernetWeb.h>
+  #endif
 #endif
 
 StdRNG fast_rng;
@@ -40,6 +43,9 @@ static char ethernet_command[MAX_POST_TEXT_LEN+1];
 #endif
 #if defined(ETHERNET_ENABLED) && defined(ETHERNET_NET_CONFIG)
 static void eth_on_network_time(uint32_t epoch) { the_mesh.applyNetworkTime(epoch); }
+#endif
+#if defined(ETHERNET_ENABLED) && defined(ETHERNET_WEB)
+  #include "WebUI.h"
 #endif
 
 void setup() {
@@ -115,6 +121,9 @@ void setup() {
   the_mesh.setNetConfig(&ethernet_cfg);    // static IP / DHCP / NTP from /room/net
   ethernet_on_time = eth_on_network_time;
   #endif
+  #ifdef ETHERNET_WEB
+  web_ui_begin();
+  #endif
   ethernet_start_task();
 #endif
 
@@ -170,6 +179,9 @@ void loop() {
 
 #ifdef ETHERNET_ENABLED
   ethernet_loop_maintain();
+#ifdef ETHERNET_WEB
+  web_loop();
+#endif
   if (ethernet_read_line(ethernet_command, sizeof(ethernet_command))) {
     char reply[160];
     reply[0] = 0;

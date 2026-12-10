@@ -1,4 +1,5 @@
 #include "MyMesh.h"
+#include <helpers/WebCore.h>
 #include <helpers/UTF8Helpers.h>
 #include <algorithm>
 
@@ -1582,6 +1583,62 @@ bool MyMesh::handleNetCommand(char* command, char* reply) {
   return false;   // eth.status / ntp.sync / ntp.status are answered by the Ethernet layer
 }
 #endif
+
+
+// custom.4b: status as one JSON object (names are escaped, numbers only otherwise)
+void MyMesh::writeStatusJson(Print& out) {
+  char b[320], name[100];
+  webEscape(name, sizeof(name), _prefs.node_name, 'j');
+  uint16_t mv = board.getBattMilliVolts();
+  int pct = -1;
+#if ROOM_BATT_WARN_ACTIVE
+  pct = battPercent(mv);
+#endif
+  snprintf(b, sizeof(b), "{\"name\":\"%s\",\"ver\":\"%s\",\"build\":\"%s\",\"uptime\":%lu,\"clock\":%lu,",
+    name, FIRMWARE_VERSION, FIRMWARE_BUILD_DATE, (unsigned long)(uptime_millis / 1000), (unsigned long)getRTCClock()->getCurrentTime());
+  out.print(b);
+  snprintf(b, sizeof(b), "\"batt_mv\":%u,\"batt_pct\":%d,\"freq_khz\":%lu,\"bw_hz\":%lu,\"sf\":%u,\"cr\":%u,\"tx\":%d,",
+    mv, pct, (unsigned long)(_prefs.freq * 1000.0f + 0.5f), (unsigned long)(_prefs.bw * 1000.0f + 0.5f), _prefs.sf, _prefs.cr, _prefs.tx_power_dbm);
+  out.print(b);
+  snprintf(b, sizeof(b), "\"noise\":%d,\"rssi\":%d,\"snr_x4\":%d,\"recv\":%lu,\"sent\":%lu,\"airtime\":%lu,\"queue\":%d,",
+    (int)_radio->getNoiseFloor(), (int)radio_driver.getLastRSSI(), (int)(radio_driver.getLastSNR() * 4),
+    (unsigned long)radio_driver.getPacketsRecv(), (unsigned long)radio_driver.getPacketsSent(),
+    (unsigned long)(getTotalAirTime() / 1000), _mgr->getOutboundTotal());
+  out.print(b);
+  int clients = 0;
+  for (int i = 0; i < acl.getNumClients(); i++) if (acl.getClientByIdx(i)->last_activity) clients++;
+  int used = 0;
+  for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) if (posts[k].post_timestamp) used++;
+  snprintf(b, sizeof(b), "\"clients\":%d,\"posts\":%d,\"posts_max\":%d,\"posted\":%u,\"pushes\":%u,",
+    clients, used, MAX_UNSYNCED_POSTS, _num_posted, _num_post_pushes);
+  out.print(b);
+#if ROOM_PERSIST_ACTIVE
+  uint32_t fs_used = 0, fs_total = 0;
+  _post_store.getUsage(&fs_used, &fs_total);
+  snprintf(b, sizeof(b), "\"store\":\"%s\",\"fs_used\":%lu,\"fs_total\":%lu,\"wms\":%u,",
+    _post_store.getStateName(), (unsigned long)fs_used, (unsigned long)fs_total, (unsigned)_post_store.getStats().last_write_ms);
+  out.print(b);
+#endif
+#if ROOM_MEMBERS_ACTIVE
+  snprintf(b, sizeof(b), "\"members\":%d,", _members.count());
+  out.print(b);
+#endif
+#if ROOM_REPEATER_ACTIVE
+  int nb = 0;
+  for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) if (_neighbours[i].heard_timestamp > 0) nb++;
+  snprintf(b, sizeof(b), "\"repeat\":%s,\"loop\":%u,\"fwd\":%lu,\"drop_hops\":%lu,\"drop_region\":%lu,\"drop_loop\":%lu,\"neighbours\":%d,",
+    _prefs.disable_fwd ? "false" : "true", _prefs.loop_detect, (unsigned long)_rstats.allowed, (unsigned long)_rstats.drop_hops,
+    (unsigned long)_rstats.drop_region, (unsigned long)_rstats.drop_loop, nb);
+  out.print(b);
+#endif
+#if ROOM_BATT_WARN_ACTIVE
+  snprintf(b, sizeof(b), "\"batt_warn\":%s,\"batt_warned\":%u,", _batt_warn_on ? "true" : "false", _batt_warned);
+  out.print(b);
+#endif
+  snprintf(b, sizeof(b), "\"clock_admin_fwd\":%lu,\"clock_ntp_delta\":%ld}", (unsigned long)_clock_fwd_secs,
+    _clock_ntp_seen ? (long)_clock_ntp_delta : 0L);
+  out.print(b);
+}
 
 void MyMesh::loop() {
   mesh::Mesh::loop();

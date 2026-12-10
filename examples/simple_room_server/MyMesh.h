@@ -320,6 +320,10 @@ public:
 
   void setLoggingOn(bool enable) override { _logging = enable; }
   void setCliOutput(Print* out) { _cli_out = out; }
+  void writeStatusJson(Print& out);         // custom.4b: status for the web interface
+#if ROOM_MEMBERS_ACTIVE
+  void exportPostsTo(Print& out, char fmt) { exportPosts(out, fmt); }   // 'c' csv, 'j' json, 't' txt
+#endif
 #if ROOM_NET_CONFIG_ACTIVE
   void setNetConfig(EthNetConfig* cfg);     // loads /room/net into cfg (defaults if missing); keeps the pointer
   void applyNetworkTime(uint32_t epoch);    // NTP result: moves the clock forward only
