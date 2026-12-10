@@ -8,6 +8,7 @@
 #include <helpers/WebCore.h>
 #include <nrf_soc.h>
 #include <nrf_sdm.h>
+#include <stdarg.h>
 
 #ifndef ETHERNET_WEB_PORT
   #define ETHERNET_WEB_PORT  80
@@ -49,8 +50,22 @@ static void web_random(uint8_t* out, size_t n) {
   NRF_RNG->TASKS_STOP = 1;
 }
 
+// Adafruit core's Print::printf has a 256-byte buffer and writes the *untruncated* length
+// (reads past the buffer for longer output). Use this instead for anything that can be long.
+static size_t web_printf(Print& c, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static size_t web_printf(Print& c, const char* fmt, ...) {
+  static char buf[768];   // main loop only
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n <= 0) return 0;
+  if (n >= (int)sizeof(buf)) n = sizeof(buf) - 1;
+  return c.write((const uint8_t*)buf, n);
+}
+
 static void web_send_simple(EthernetClient& c, int code, const char* text) {
-  c.printf("HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n%d %s\r\n",
+  web_printf(c, "HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n%d %s\r\n",
            code, text, code, text);
 }
 

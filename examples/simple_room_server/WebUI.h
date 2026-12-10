@@ -14,7 +14,7 @@ static const char WEB_CSP[] =
   "img-src data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 static void web_head(EthernetClient& c, int code, const char* status, const char* ctype, const char* extra = NULL) {
-  c.printf("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+  web_printf(c, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
            "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: %s\r\nConnection: close\r\n",
            code, status, ctype, WEB_CSP);
   if (extra) c.print(extra);
@@ -44,14 +44,14 @@ static void web_login_page(EthernetClient& c, const char* msg) {
   c.print("<!doctype html><html lang=de><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
           "<link rel=icon href='data:,'><title>Anmelden</title>");
   c.print(WEB_STYLE);
-  c.printf("</head><body><header><h1>%s</h1></header><main><section style='max-width:360px;margin:40px auto'>"
+  web_printf(c, "</head><body><header><h1>%s</h1></header><main><section style='max-width:360px;margin:40px auto'>"
            "<h2>Admin-Anmeldung</h2><form method=post action=/login>"
            "<p><input type=password name=pw maxlength=15 autofocus autocomplete=current-password placeholder=Admin-Passwort></p>"
            "<p><button type=submit>Anmelden</button></p></form>", name);
   if (msg && msg[0]) {
     char m[160];
     webEscape(m, sizeof(m), msg, 'h');
-    c.printf("<p class=err>%s</p>", m);
+    web_printf(c, "<p class=err>%s</p>", m);
   }
   c.print("<p class=muted>Verbindung ohne Verschl&uuml;sselung (HTTP). Nur im Heimnetz verwenden.</p></section></main></body></html>");
 }
@@ -87,9 +87,9 @@ static void web_app_page(EthernetClient& c, WebSession* s) {
   webEscape(name, sizeof(name), the_mesh.getNodeName(), 'h');
   c.print("<!doctype html><html lang=de><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
           "<link rel=icon href='data:,'>");
-  c.printf("<meta name=csrf content='%s'><title>%s</title>", s->csrf, name);
+  web_printf(c, "<meta name=csrf content='%s'><title>%s</title>", s->csrf, name);
   c.print(WEB_STYLE);
-  c.printf("</head><body><header><h1>%s</h1><button id=lo>Abmelden</button></header><main>", name);
+  web_printf(c, "</head><body><header><h1>%s</h1><button id=lo>Abmelden</button></header><main>", name);
   c.print("<section><h2>Status</h2><table id=st><tbody><tr><td>Lade&hellip;</td></tr></tbody></table><p class=muted id=upd></p></section>"
           "<section><h2>Export der Posts</h2><a class=b href='/export?f=csv'>CSV</a><a class=b href='/export?f=json'>JSON</a>"
           "<a class=b href='/export?f=txt'>Text</a></section>"
@@ -164,7 +164,7 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
     else snprintf(ntp, sizeof(ntp), "%s, noch keine Antwort (%s)", ethernet_cfg.ntp_host, ethernet_ntp_last_err);
     char ntp_e[160];
     webEscape(ntp_e, sizeof(ntp_e), ntp, 'j');
-    c.printf(",\"eth\":{\"mode\":\"%s\",\"ip\":\"%u.%u.%u.%u\",\"gw\":\"%u.%u.%u.%u\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"ntp\":\"%s\"}}",
+    web_printf(c, ",\"eth\":{\"mode\":\"%s\",\"ip\":\"%u.%u.%u.%u\",\"gw\":\"%u.%u.%u.%u\",\"mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"ntp\":\"%s\"}}",
              ethernet_cfg.mode == ETH_MODE_STATIC ? "statisch" : "DHCP", ip[0], ip[1], ip[2], ip[3], g[0], g[1], g[2], g[3],
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ntp_e);
     return;
