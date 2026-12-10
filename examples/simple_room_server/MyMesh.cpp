@@ -325,7 +325,11 @@ bool MyMesh::isLooped(const mesh::Packet* packet, const uint8_t max_counters[]) 
   uint8_t n = 0;
   const uint8_t* path = packet->path;
   while (hash_count > 0) {      // count how many times this node is already in the path
+#if ROOM_RPT_ID_ACTIVE
+    if (isForwardHashMatch(path, hash_size)) n++;   // repeater hash or (older paths) room hash
+#else
     if (self_id.isHashMatch(path, hash_size)) n++;
+#endif
     hash_count--;
     path += hash_size;
   }
@@ -456,6 +460,64 @@ static const char* loopName(uint8_t m) {
 
 // "set repeat on|off" (re-enabled) and "room.repeat" (status + counters)
 bool MyMesh::handleRepeatCommand(char* command, char* reply) {
+#if ROOM_RPT_ID_ACTIVE
+  if (memcmp(command, "discover.neighbors", 18) == 0) {   // official repeater syntax
+    const char* sub = command + 18;
+    while (*sub == ' ') sub++;
+    if (*sub != 0) {
+      strcpy(reply, "Err - discover.neighbors has no options");
+    } else {
+      sendNodeDiscoverReq();
+      strcpy(reply, "OK - Discover sent");
+    }
+    return true;
+  }
+  if (strcmp(command, "get repeater.name") == 0) {
+    char nm[32];
+    sprintf(reply, "> %s%s", repeaterName(nm), _rpt_name[0] ? "" : " (default)");
+    return true;
+  }
+  if (memcmp(command, "set repeater.name ", 18) == 0) {
+    const char* v = command + 18;
+    while (*v == ' ') v++;
+    size_t n = strlen(v);
+    while (n > 0 && v[n - 1] == ' ') n--;
+    bool ok = n < sizeof(_rpt_name);
+    for (size_t i = 0; ok && i < n; i++) if ((uint8_t)v[i] < 0x20) ok = false;
+    if (!ok) { strcpy(reply, "Err - name max 31 chars, printable"); return true; }
+    if (n == 0 || (n == 7 && memcmp(v, "default", 7) == 0)) {
+      _rpt_name[0] = 0;
+    } else {
+      memcpy(_rpt_name, v, n); _rpt_name[n] = 0;
+    }
+    char nm[32];
+    if (saveRepeaterName()) sprintf(reply, "OK - repeater name: %s (sent with next advert)", repeaterName(nm));
+    else strcpy(reply, "Err - could not save (post store not available)");
+    return true;
+  }
+  if (strcmp(command, "get repeater.key") == 0) {
+    if (!_rpt_ok) { strcpy(reply, "Err - no repeater identity"); return true; }
+    strcpy(reply, "> ");
+    mesh::Utils::toHex(&reply[2], _rpt_id.pub_key, PUB_KEY_SIZE);
+    return true;
+  }
+  if (strcmp(command, "repeater.info") == 0) {
+    char nm[32];
+    if (!_rpt_ok) { strcpy(reply, "repeater identity: none (forwarding uses room hash)"); return true; }
+    char rh[7], mh[7];
+    mesh::Utils::toHex(rh, _rpt_id.pub_key, 3);
+    mesh::Utils::toHex(mh, self_id.pub_key, 3);
+    snprintf(reply, MAX_POST_TEXT_LEN, "repeater: %s hash=%s room hash=%s adverts=%s",
+      repeaterName(nm), rh, mh, _prefs.disable_fwd ? "off (repeat off)" : "on");
+    return true;
+  }
+  if (strcmp(command, "repeater.advert") == 0) {
+    if (!_rpt_ok || _prefs.disable_fwd) { strcpy(reply, "Err - repeat is off or no repeater identity"); return true; }
+    sendRepeaterAdvert(true, 500);
+    strcpy(reply, "OK - repeater advert sent");
+    return true;
+  }
+#endif
   if (memcmp(command, "set repeat on", 13) == 0) {
     _prefs.disable_fwd = 0;
     if (_prefs.loop_detect == LOOP_DETECT_OFF) _prefs.loop_detect = LOOP_DETECT_MINIMAL;   // repeater default
@@ -481,6 +543,124 @@ bool MyMesh::handleRepeatCommand(char* command, char* reply) {
   }
   return false;
 }
+
+#if ROOM_RPT_ID_ACTIVE
+#define RPT_NAME_FILE  "/room/rpt"
+
+const char* MyMesh::repeaterName(char* buf) {   // buf: 32 bytes
+  if (_rpt_name[0]) {
+    strcpy(buf, _rpt_name);
+  } else {
+    snprintf(buf, 32, "%.27s RPT", _prefs.node_name);
+  }
+  return buf;
+}
+
+void MyMesh::loadRepeaterName() {
+  uint8_t buf[2 + sizeof(_rpt_name)];
+  int n = _post_store.readFile(RPT_NAME_FILE, buf, sizeof(buf));
+  if (n >= 2 && buf[0] == 'R' && buf[1] == 1) {
+    int len = n - 2;
+    if (len > (int)sizeof(_rpt_name) - 1) len = sizeof(_rpt_name) - 1;
+    memcpy(_rpt_name, &buf[2], len);
+    _rpt_name[len] = 0;
+  }
+}
+
+bool MyMesh::saveRepeaterName() {
+  if (_post_store.getState() != PostStore::ST_OK) return false;
+  uint8_t buf[2 + sizeof(_rpt_name)];
+  size_t len = strlen(_rpt_name);
+  buf[0] = 'R'; buf[1] = 1;
+  memcpy(&buf[2], _rpt_name, len);
+  return _post_store.writeFileAtomic(RPT_NAME_FILE, buf, 2 + len);
+}
+
+mesh::Packet* MyMesh::createRepeaterAdvert() {
+  char nm[32];
+  repeaterName(nm);
+  uint8_t app_data[MAX_ADVERT_DATA_SIZE];
+  uint8_t app_data_len;
+  if (_prefs.advert_loc_policy == ADVERT_LOC_NONE) {
+    AdvertDataBuilder builder(ADV_TYPE_REPEATER, nm);
+    app_data_len = builder.encodeTo(app_data);
+  } else if (_prefs.advert_loc_policy == ADVERT_LOC_SHARE) {
+    AdvertDataBuilder builder(ADV_TYPE_REPEATER, nm, sensors.node_lat, sensors.node_lon);
+    app_data_len = builder.encodeTo(app_data);
+  } else {
+    AdvertDataBuilder builder(ADV_TYPE_REPEATER, nm, _prefs.node_lat, _prefs.node_lon);
+    app_data_len = builder.encodeTo(app_data);
+  }
+  return createAdvert(_rpt_id, app_data, app_data_len);
+}
+
+// The repeater only announces itself while forwarding is on.
+void MyMesh::sendRepeaterAdvert(bool flood, uint32_t delay_millis) {
+  if (!_rpt_ok || _prefs.disable_fwd) return;
+  mesh::Packet* pkt = createRepeaterAdvert();
+  if (pkt == NULL) return;
+  if (flood) {
+    sendFloodScoped(default_scope, pkt, delay_millis, _prefs.path_hash_mode + 1);
+  } else {
+    sendZeroHop(pkt, delay_millis);
+  }
+}
+
+#define CTL_TYPE_NODE_DISCOVER_REQ   0x80
+#define CTL_TYPE_NODE_DISCOVER_RESP  0x90
+
+// ported from simple_repeater (v1.19.0); answers with the REPEATER identity
+void MyMesh::onControlDataRecv(mesh::Packet* packet) {
+  uint8_t type = packet->payload[0] & 0xF0;
+  if (type == CTL_TYPE_NODE_DISCOVER_REQ && packet->payload_len >= 6
+      && _rpt_ok && !_prefs.disable_fwd
+      && !(_prefs.advert_interval == 0 && _prefs.flood_advert_interval == 0)   // hidden node
+      && _discover_limiter.allow(getRTCClock()->getCurrentTime())) {
+    int i = 1;
+    uint8_t filter = packet->payload[i++];
+    uint32_t tag;
+    memcpy(&tag, &packet->payload[i], 4); i += 4;
+    uint32_t since = 0;
+    if (packet->payload_len >= i + 4) { memcpy(&since, &packet->payload[i], 4); i += 4; }
+
+    if ((filter & (1 << ADV_TYPE_REPEATER)) != 0 && _prefs.discovery_mod_timestamp >= since) {
+      bool prefix_only = packet->payload[0] & 1;
+      uint8_t data[6 + PUB_KEY_SIZE];
+      data[0] = CTL_TYPE_NODE_DISCOVER_RESP | ADV_TYPE_REPEATER;
+      data[1] = packet->_snr;
+      memcpy(&data[2], &tag, 4);
+      memcpy(&data[6], _rpt_id.pub_key, PUB_KEY_SIZE);
+      auto resp = createControlData(data, prefix_only ? 6 + 8 : 6 + PUB_KEY_SIZE);
+      if (resp) sendZeroHop(resp, getRetransmitDelay(resp) * 4);
+    }
+  } else if (type == CTL_TYPE_NODE_DISCOVER_RESP && packet->payload_len >= 6 + PUB_KEY_SIZE) {
+    if ((packet->payload[0] & 0x0F) != ADV_TYPE_REPEATER) return;
+    if (_pending_discover_tag == 0 || millisHasNowPassed(_pending_discover_until)) {
+      _pending_discover_tag = 0;
+      return;
+    }
+    uint32_t tag;
+    memcpy(&tag, &packet->payload[2], 4);
+    if (tag != _pending_discover_tag) return;
+    mesh::Identity id(&packet->payload[6]);
+    if (id.matches(self_id) || (_rpt_ok && id.matches(_rpt_id))) return;
+    putNeighbour(id, getRTCClock()->getCurrentTime(), packet->getSNR());
+  }
+}
+
+void MyMesh::sendNodeDiscoverReq() {
+  uint8_t data[10];
+  data[0] = CTL_TYPE_NODE_DISCOVER_REQ;   // prefix_only = 0
+  data[1] = (1 << ADV_TYPE_REPEATER);
+  getRNG()->random(&data[2], 4);          // tag
+  memcpy(&_pending_discover_tag, &data[2], 4);
+  _pending_discover_until = futureMillis(60000);
+  uint32_t since = 0;
+  memcpy(&data[6], &since, 4);
+  auto pkt = createControlData(data, sizeof(data));
+  if (pkt) sendZeroHop(pkt);
+}
+#endif
 #else
 bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   if (_prefs.disable_fwd) return false;
@@ -897,7 +1077,16 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
       region_map(key_store), temp_map(key_store),
       _cli(board, rtc, sensors, region_map, acl, &_prefs, this),
       telemetry(MAX_PACKET_PAYLOAD - 4)
+#if ROOM_RPT_ID_ACTIVE
+      , _discover_limiter(4, 120)    // like simple_repeater: max 4 discover responses per 2 minutes
+#endif
 {
+#if ROOM_RPT_ID_ACTIVE
+  _rpt_ok = false;
+  _rpt_name[0] = 0;                  // empty = default "<node name> RPT"
+  _pending_discover_tag = 0;
+  _pending_discover_until = 0;
+#endif
   last_millis = 0;
   uptime_millis = 0;
   next_local_advert = next_flood_advert = 0;
@@ -1003,6 +1192,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
   restorePosts();
 #if ROOM_BATT_WARN_ACTIVE
   if (_post_store.getState() == PostStore::ST_OK) loadBattState();
+#if ROOM_RPT_ID_ACTIVE
+  if (_post_store.getState() == PostStore::ST_OK) loadRepeaterName();
+#endif
   _next_batt_check = futureMillis(120000UL);   // first reading 2 minutes after boot
 #endif
 #endif
@@ -1150,6 +1342,9 @@ void MyMesh::sendSelfAdvertisement(int delay_millis, bool flood) {
   } else {
     MESH_DEBUG_PRINTLN("ERROR: unable to create advertisement packet!");
   }
+#if ROOM_RPT_ID_ACTIVE
+  sendRepeaterAdvert(flood, (uint32_t)delay_millis + RPT_ADVERT_GAP_MILLIS);
+#endif
 }
 
 void MyMesh::updateAdvertTimer() {
@@ -1635,6 +1830,16 @@ void MyMesh::writeStatusJson(Print& out) {
   snprintf(b, sizeof(b), "\"batt_warn\":%s,\"batt_warned\":%u,", _batt_warn_on ? "true" : "false", _batt_warned);
   out.print(b);
 #endif
+#if ROOM_RPT_ID_ACTIVE
+  if (_rpt_ok) {
+    char nm[32], key[2 * PUB_KEY_SIZE + 1];
+    repeaterName(nm);
+    webEscape(name, sizeof(name), nm, 'j');
+    mesh::Utils::toHex(key, _rpt_id.pub_key, PUB_KEY_SIZE);
+    snprintf(b, sizeof(b), "\"rpt_name\":\"%s\",\"rpt_key\":\"%s\",", name, key);
+    out.print(b);
+  }
+#endif
   snprintf(b, sizeof(b), "\"clock_admin_fwd\":%lu,\"clock_ntp_delta\":%ld}", (unsigned long)_clock_fwd_secs,
     _clock_ntp_seen ? (long)_clock_ntp_delta : 0L);
   out.print(b);
@@ -1690,12 +1895,18 @@ void MyMesh::loop() {
     mesh::Packet *pkt = createSelfAdvert();
     uint32_t delay_millis = 0;
     if (pkt) sendFloodScoped(default_scope, pkt, delay_millis, _prefs.path_hash_mode + 1);
+#if ROOM_RPT_ID_ACTIVE
+    sendRepeaterAdvert(true, RPT_ADVERT_GAP_MILLIS);
+#endif
 
     updateFloodAdvertTimer(); // schedule next flood advert
     updateAdvertTimer();      // also schedule local advert (so they don't overlap)
   } else if (next_local_advert && millisHasNowPassed(next_local_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
     if (pkt) sendZeroHop(pkt);
+#if ROOM_RPT_ID_ACTIVE
+    sendRepeaterAdvert(false, RPT_ADVERT_GAP_MILLIS);
+#endif
 
     updateAdvertTimer(); // schedule next local advert
   }
@@ -2288,6 +2499,9 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
 #if ROOM_MEMBERS_ACTIVE || ROOM_REPEATER_ACTIVE
 void MyMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp,
                           const uint8_t* app_data, size_t app_data_len) {
+#if ROOM_RPT_ID_ACTIVE
+  if (_rpt_ok && id.matches(_rpt_id)) return;   // our own repeater advert, echoed back by another node
+#endif
   mesh::Mesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);   // chain to super impl
   AdvertDataParser parser(app_data, app_data_len);
 #if ROOM_REPEATER_ACTIVE

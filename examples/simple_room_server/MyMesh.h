@@ -93,6 +93,11 @@ struct PostInfo {
 #if defined(ROOM_REPEATER) && ROOM_REPEATER
 // custom.3: room server that also forwards packets like a repeater
 #define ROOM_REPEATER_ACTIVE 1
+#if defined(ROOM_RPT_IDENTITY) && ROOM_RPT_IDENTITY && ROOM_PERSIST_ACTIVE
+  #define ROOM_RPT_ID_ACTIVE 1
+  #include "../simple_repeater/RateLimiter.h"
+  #define RPT_ADVERT_GAP_MILLIS  2000   // repeater advert follows the room advert after 2 s
+#endif
 #ifndef ROOM_MAX_NEIGHBOURS
   #define ROOM_MAX_NEIGHBOURS  50
 #endif
@@ -184,6 +189,21 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t _notice_acks[4];
   uint8_t _notice_ack_idx;
 #endif
+#if ROOM_RPT_ID_ACTIVE
+  // custom.5: separate repeater identity (own key, name, REPEATER adverts, forwarding hash, discovery)
+  mesh::LocalIdentity _rpt_id;
+  bool _rpt_ok;
+  char _rpt_name[32];
+  RateLimiter _discover_limiter;
+  uint32_t _pending_discover_tag;
+  unsigned long _pending_discover_until;
+  void loadRepeaterName();
+  bool saveRepeaterName();
+  mesh::Packet* createRepeaterAdvert();
+  void sendRepeaterAdvert(bool flood, uint32_t delay_millis);
+  void sendNodeDiscoverReq();
+  const char* repeaterName(char* buf);
+#endif
 #if ROOM_REPEATER_ACTIVE
   RoomNeighbour _neighbours[ROOM_MAX_NEIGHBOURS];
   RepeatStats _rstats;
@@ -260,6 +280,14 @@ protected:
   mesh::DispatcherAction onRecvPacket(mesh::Packet* pkt) override;
 
   bool allowPacketForward(const mesh::Packet* packet) override;
+#if ROOM_RPT_ID_ACTIVE
+  const mesh::Identity& getForwardIdentity() const override { return _rpt_ok ? (const mesh::Identity&)_rpt_id : (const mesh::Identity&)self_id; }
+  bool isForwardHashMatch(const uint8_t* hash, uint8_t len) const override {
+    // repeater hash; the room hash is still accepted for direct paths learned before custom.5
+    return (_rpt_ok && _rpt_id.isHashMatch(hash, len)) || self_id.isHashMatch(hash, len);
+  }
+  void onControlDataRecv(mesh::Packet* packet) override;
+#endif
   void onAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, const mesh::Identity& sender, uint8_t* data, size_t len) override;
   int searchPeersByHash(const uint8_t* hash) override ;
   void getPeerSharedSecret(uint8_t* dest_secret, int peer_idx) override;
@@ -321,6 +349,10 @@ public:
   void setLoggingOn(bool enable) override { _logging = enable; }
   void setCliOutput(Print* out) { _cli_out = out; }
   void writeStatusJson(Print& out);         // custom.4b: status for the web interface
+#if ROOM_RPT_ID_ACTIVE
+  void setRepeaterIdentity(const mesh::LocalIdentity& id, bool ok) { _rpt_id = id; _rpt_ok = ok; }
+  bool hasRepeaterIdentity() const { return _rpt_ok; }
+#endif
 #if ROOM_MEMBERS_ACTIVE
   void exportPostsTo(Print& out, char fmt) { exportPosts(out, fmt); }   // 'c' csv, 'j' json, 't' txt
   void writeMembersJson(Print& out);        // custom.4c: member register for the web interface

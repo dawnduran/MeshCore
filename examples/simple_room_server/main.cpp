@@ -100,6 +100,44 @@ void setup() {
   Serial.print("Room ID: ");
   mesh::Utils::printHex(Serial, the_mesh.self_id.pub_key, PUB_KEY_SIZE); Serial.println();
 
+#if ROOM_RPT_ID_ACTIVE
+  // custom.5: separate repeater identity in its own file "_rptr.id". The room identity ("_main") is never touched.
+  {
+    mesh::LocalIdentity rpt;
+    bool rpt_ok = false;
+    char rpt_file[40];
+  #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+    strcpy(rpt_file, "/_rptr.id");
+  #else
+    strcpy(rpt_file, "/identity/_rptr.id");
+  #endif
+    if (fs->exists(rpt_file)) {
+      rpt_ok = store.load("_rptr", rpt);   // exists but unreadable: stays disabled, file is NOT overwritten
+      if (!rpt_ok) Serial.println("Repeater ID: file unreadable, repeater identity disabled");
+    } else {
+      // new key whose 1-, 2- and 3-byte hashes all differ from the room's, and not a reserved hash
+      int count = 0;
+      do {
+        rpt = radio_new_identity(); count++;
+      } while (count < 50 && (rpt.pub_key[0] == 0x00 || rpt.pub_key[0] == 0xFF
+               || rpt.pub_key[0] == the_mesh.self_id.pub_key[0]
+               || rpt.pub_key[1] == the_mesh.self_id.pub_key[1]
+               || rpt.pub_key[2] == the_mesh.self_id.pub_key[2]));
+      if (count < 50 && store.save("_rptr", rpt)) {
+        mesh::LocalIdentity chk;
+        rpt_ok = store.load("_rptr", chk) && memcmp(chk.pub_key, rpt.pub_key, PUB_KEY_SIZE) == 0;
+      }
+      if (!rpt_ok) Serial.println("Repeater ID: could not create, repeater identity disabled");
+    }
+    if (rpt_ok && memcmp(rpt.pub_key, the_mesh.self_id.pub_key, PUB_KEY_SIZE) == 0) rpt_ok = false;   // paranoia
+    the_mesh.setRepeaterIdentity(rpt, rpt_ok);
+    if (rpt_ok) {
+      Serial.print("Repeater ID: ");
+      mesh::Utils::printHex(Serial, rpt.pub_key, PUB_KEY_SIZE); Serial.println();
+    }
+  }
+#endif
+
   command[0] = 0;
 #ifdef ETHERNET_ENABLED
   ethernet_command[0] = 0;

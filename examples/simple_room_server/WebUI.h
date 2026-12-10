@@ -37,6 +37,7 @@ static const char WEB_STYLE[] =
   "input,select{padding:7px;border:1px solid #bbb;border-radius:6px;width:100%;box-sizing:border-box}.err{color:#b00020}.ok{color:#1b6e2a}.muted{color:#5a6372;font-size:13px}"
   "nav{max-width:880px;margin:10px auto 0;padding:0 12px}.tab{background:#dde3ea;color:#24415f}.tab.on{background:#24415f;color:#fff}"
   ".sm{padding:4px 8px;font-size:13px}.fi{width:auto;min-width:180px;margin-right:4px}.gh{font-weight:600;color:#24415f;padding-top:14px}"
+  ".rl{display:inline-block;margin:0 10px 6px 0;font-size:13px}.rl .fi{min-width:0;width:90px}.rl select{width:auto}"
   ".post{border-bottom:1px solid #eee;padding:6px 0}.ph{font-size:14px}pre{background:#111;color:#ddd;padding:8px;border-radius:6px;max-height:360px;overflow:auto;white-space:pre-wrap}"
   "form.row{display:flex;gap:6px;margin-top:8px}form.row input{flex:1}#msg{max-width:880px;margin:8px auto;padding:0 12px;min-height:1em}"
   "</style>";
@@ -93,6 +94,7 @@ function renderStatus(j){var t=$('st');t.textContent='';var tb=el('tbody');
  if(j.store!==undefined)row(tb,'Speicher',j.store+', '+j.fs_used+' / '+j.fs_total+' B, letzte Schreibdauer '+j.wms+' ms');
  if(j.members!==undefined)row(tb,'Mitglieder',j.members+' bekannt, '+j.clients+' verbunden');
  if(j.repeat!==undefined)row(tb,'Repeater',(j.repeat?'an':'aus')+', weitergeleitet '+j.fwd+', verworfen: Hops '+j.drop_hops+', Region '+j.drop_region+', Schleife '+j.drop_loop+', Nachbarn '+j.neighbours);
+ if(j.rpt_name!==undefined)row(tb,'Repeater-Identität',j.rpt_name+', ID '+j.rpt_key.slice(0,2).toUpperCase()+' / '+j.rpt_key.slice(0,4).toUpperCase()+' / '+j.rpt_key.slice(0,6).toUpperCase()+(j.repeat?'':' (Adverts aus, Weiterleitung aus)'));
  if(j.batt_warn!==undefined)row(tb,'Akkuwarnung',(j.batt_warn?'an':'aus')+', gesendet: '+(['keine','50 %','30 %'][j.batt_warned]||'?'));
  row(tb,'Uhrkorrektur','Admin-Login +'+j.clock_admin_fwd+' s, NTP '+j.clock_ntp_delta+' s');
  if(j.eth){row(tb,'Ethernet',j.eth.mode+' '+j.eth.ip+', Gateway '+j.eth.gw+', MAC '+j.eth.mac);row(tb,'NTP',j.eth.ntp)}
@@ -131,13 +133,32 @@ var SET=[
   ['ro.password','Nur-Lesen-Passwort','secret'],['allow.read.only','Lesen ohne Passwort','sel',['on','off']],
   ['lat','Breitengrad','text'],['lon','Längengrad','text'],['advert.loc','Position im Advert','sel',['none','share','prefs']],
   ['advert.interval','Advert-Intervall (Minuten)','text'],['flood.advert.interval','Flood-Advert-Intervall (Stunden)','text']]],
- ['Funk',[['radio','Frequenz,Bandbreite,SF,CR','text'],['tx','Sendeleistung (dBm)','text'],['af','Airtime-Faktor','text']]],
- ['Repeater',[['repeat','Weiterleitung','sel',['on','off']],['loop.detect','Loop-Erkennung','sel',['off','minimal','moderate','strict']],
+ ['Funk',[['radio','Funkparameter','radio'],['tx','Sendeleistung (dBm)','text'],['af','Airtime-Faktor','text']]],
+ ['Repeater',[['repeat','Weiterleitung','sel',['on','off']],['repeater.name','Repeater-Name','text'],['loop.detect','Loop-Erkennung','sel',['off','minimal','moderate','strict']],
   ['flood.max','Max. Hops (Flood)','text'],['flood.max.unscoped','Max. Hops ohne Region','text'],['flood.max.advert','Max. Hops für Adverts','text'],
   ['txdelay','Sendeverzögerung Flood (Faktor)','text'],['direct.txdelay','Sendeverzögerung Direkt (Faktor)','text'],
   ['rxdelay','Empfangsverzögerung (Basis)','text'],['multi.acks','Zusätzliche ACKs','text'],['path.hash.mode','Path-Hash-Modus (0=1 B, 1=2 B, 2=3 B)','text']]]];
-function val(t){var l=t.trim().split('\n').pop().replace(/^\s*-> ?/,'');if(/^(ERR|Err|Error|unknown|\?)/i.test(l))return null;return l.replace(/^> ?/,'')}
-function field(tb,f){var r=el('tr'),k=f[0];r.appendChild(el('td',f[1]));var c=el('td'),inp;
+function val(t){var l=t.trim().split('\n').pop().replace(/^\s*-> ?/,'');if(/^(ERR|Err|Error|unknown|\?)/i.test(l))return null;return l.replace(/^> ?/,'').replace(/ \(default\)$/,'')}
+var BWS=['7.8','10.4','15.6','20.8','31.25','41.7','62.5','125','250','500'];
+function radioField(tb){var r=el('tr');r.appendChild(el('td','Frequenz / Bandbreite / SF / CR'));var c=el('td');
+ function lab(t,x){var s=el('label',t+' ');s.className='rl';s.appendChild(x);c.appendChild(s);return x}
+ var fq=el('input');fq.type='text';fq.inputMode='decimal';fq.maxLength=10;fq.size=9;fq.className='fi';
+ var bw=el('select'),sf=el('select'),cr=el('select');
+ function opts(s,a){a.forEach(function(o){var op=el('option',String(o));op.value=String(o);s.appendChild(op)})}
+ opts(bw,BWS);opts(sf,[5,6,7,8,9,10,11,12]);opts(cr,[5,6,7,8]);
+ lab('Frequenz (MHz)',fq);lab('Bandbreite (kHz)',bw);lab('SF',sf);lab('CR 4/',cr);[fq,bw,sf,cr].forEach(function(x){x.disabled=true});
+ var sv=act('Speichern',function(){var f=parseFloat(fq.value.replace(',','.'));
+  if(!(f>=150&&f<=2500)){msg('Frequenz ungültig (150 bis 2500 MHz).',true);return}
+  var v=f.toFixed(3)+','+bw.value+','+sf.value+','+cr.value;
+  if(!confirm('Funkparameter auf '+v+' setzen? Aktiv erst nach Neustart. Falsche Werte trennen das Gerät vom Mesh, dann nur per USB oder Ethernet korrigierbar.'))return;
+  cli('set radio '+v).then(function(){return load()}).then(function(){setTimeout(loadStatus,300)})});
+ c.appendChild(sv);r.appendChild(c);tb.appendChild(r);
+ function load(){return cli('get radio',true).then(function(t){var x=val(t);if(x===null){fq.placeholder='nicht verfügbar';sv.disabled=true;return}
+  var p=x.split(',');fq.value=parseFloat(p[0]).toFixed(3);var b=parseFloat(p[1]),hit=null;
+  BWS.forEach(function(o){if(Math.abs(parseFloat(o)-b)<0.05)hit=o});if(hit===null){hit=String(b);opts(bw,[hit])}bw.value=hit;
+  sf.value=String(parseInt(p[2],10));cr.value=String(parseInt(p[3],10));[fq,bw,sf,cr].forEach(function(x){x.disabled=false})})}
+ return load}
+function field(tb,f){if(f[2]=='radio')return radioField(tb);var r=el('tr'),k=f[0];r.appendChild(el('td',f[1]));var c=el('td'),inp;
  if(f[2]=='sel'){inp=el('select');f[3].forEach(function(o){var op=el('option',o);op.value=o;inp.appendChild(op)})}
  else{inp=el('input');inp.type=f[2]=='secret'?'password':'text';inp.maxLength=f[2]=='secret'?15:60}
  inp.className='fi';inp.disabled=true;c.appendChild(inp);
@@ -151,6 +172,7 @@ function renderSettings(){var b=$('sl');b.textContent='';var loaders=[];
  c.appendChild(act('Speichern',function(){var v=pw.value.trim();if(!v)return;if(confirm('Admin-Passwort wirklich ändern? Es gilt sofort für App, Telnet und Web.'))cli('password '+v).then(function(){pw.value=''})}));r.appendChild(c);b.appendChild(r);
  function line(label,state,btns){var r=el('tr');r.appendChild(el('td',label));var c=el('td');c.appendChild(el('span',state+' '));btns.forEach(function(x){c.appendChild(x)});r.appendChild(c);b.appendChild(r)}
  function run(cmd){return function(){cli(cmd).then(function(){setTimeout(loadStatus,300)})}}
+ if(st&&st.rpt_name!==undefined)line('Repeater',st.repeat?'an':'aus',[act('Nachbarn suchen',function(){cli('discover.neighbors').then(function(){msg('Suche läuft, Antworten kommen innerhalb von ca. 1 Minute. Danach im Status oder per "neighbors" in der Konsole ansehen.')})}),act('Repeater-Advert senden',run('repeater.advert'))]);
  if(st&&st.batt_warn!==undefined)line('Akkuwarnung',st.batt_warn?'an':'aus',[act(st.batt_warn?'Ausschalten':'Einschalten',run('room.batt warn '+(st.batt_warn?'off':'on'))),act('Testwarnung senden',run('room.batt test'))]);
  if(st&&st.eth){line('NTP',st.eth.ntp,[act('Jetzt abfragen',run('ntp.sync')),act('Server ändern',function(){var v=prompt('NTP-Server (Name oder IP):','pool.ntp.org');if(v)cli('ntp.set '+v.trim())})]);
   line('Netzwerk',st.eth.mode+' '+st.eth.ip,[act('Statische IP',function(){var v=prompt('IP Maske Gateway [DNS], mit Leerzeichen getrennt:',st.eth.ip+' 255.255.255.0 '+st.eth.gw+' '+st.eth.gw);if(v)cli('eth.ip '+v.trim())}),

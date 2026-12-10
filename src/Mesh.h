@@ -57,6 +57,18 @@ protected:
   virtual bool allowPacketForward(const Packet* packet);
 
   /**
+   * \brief  custom: identity whose hash is written into the path when this node forwards (flood).
+   *         Default: self_id (unchanged behaviour). A node with a separate repeater identity overrides this.
+   */
+  virtual const Identity& getForwardIdentity() const { return self_id; }
+
+  /**
+   * \brief  custom: does 'hash' (next hop in a direct path / TRACE) address this node as a forwarder?
+   *         Default: self_id only (unchanged behaviour).
+   */
+  virtual bool isForwardHashMatch(const uint8_t* hash, uint8_t len) const { return self_id.isHashMatch(hash, len); }
+
+  /**
    * \returns  number of milliseconds delay to apply to retransmitting the given packet.
    */
   virtual uint32_t getRetransmitDelay(const Packet* packet);
