@@ -890,6 +890,13 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   dirty_contacts_expiry = 0;
   _logging = false;
   region_load_active = false;
+#if ROOM_BATT_WARN_ACTIVE
+  _batt_avg_mv = 0;
+  _batt_warned = 0;
+  _batt_low_count = 0;
+  _batt_warn_on = true;
+  _next_batt_check = 0;   // set in begin()
+#endif
 #if ROOM_REPEATER_ACTIVE
   for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) _neighbours[i] = RoomNeighbour();
   memset(&_rstats, 0, sizeof(_rstats));
@@ -974,6 +981,10 @@ void MyMesh::begin(FILESYSTEM *fs) {
 #if ROOM_PERSIST_ACTIVE
   _post_store.begin();
   restorePosts();
+#if ROOM_BATT_WARN_ACTIVE
+  if (_post_store.getState() == PostStore::ST_OK) loadBattState();
+  _next_batt_check = futureMillis(120000UL);   // first reading 2 minutes after boot
+#endif
 #endif
 #if ROOM_MEMBERS_ACTIVE
   _members.load(&_post_store);
@@ -1316,6 +1327,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       addSystemPost(msg);
       snprintf(reply, MAX_POST_TEXT_LEN, "OK");
     }
+#if ROOM_BATT_WARN_ACTIVE
+  } else if (handleBattCommand(command, reply)) {
+    // custom.3: room.batt
+#endif
 #if ROOM_REPEATER_ACTIVE
   } else if (handleRepeatCommand(command, reply)) {
     // custom.3: set repeat on|off, room.repeat
@@ -1335,6 +1350,103 @@ bool MyMesh::saveFilter(ClientInfo* client) {
 #endif
   return client->isAdmin();    // only save Admins
 }
+
+
+#if ROOM_BATT_WARN_ACTIVE
+// Single-cell Li-ion/LiPo, light load. 3.30 V counts as empty (0 %), 4.20 V as full.
+static const uint16_t BATT_CURVE_MV[]  = { 3300, 3400, 3500, 3600, 3650, 3700, 3750, 3800, 3900, 4000, 4100, 4200 };
+static const uint8_t  BATT_CURVE_PCT[] = {    0,    3,    8,   15,   25,   35,   45,   52,   65,   78,   90,  100 };
+#define BATT_CURVE_N  (sizeof(BATT_CURVE_MV) / sizeof(BATT_CURVE_MV[0]))
+#define BATT_FILE  "/room/batt"
+#define BATT_CHECK_MILLIS   60000UL    // one reading per minute
+#define BATT_CONFIRM        3          // 3 smoothed readings in a row below the threshold
+#define BATT_MIN_VALID_MV   2500       // below: no battery connected / bad reading, ignored
+#define BATT_MAX_VALID_MV   4500
+
+uint8_t MyMesh::battPercent(uint16_t mv) {
+  if (mv <= BATT_CURVE_MV[0]) return 0;
+  if (mv >= BATT_CURVE_MV[BATT_CURVE_N - 1]) return 100;
+  for (size_t i = 1; i < BATT_CURVE_N; i++) {
+    if (mv < BATT_CURVE_MV[i]) {   // linear between the two curve points
+      uint32_t span_mv = BATT_CURVE_MV[i] - BATT_CURVE_MV[i - 1];
+      uint32_t span_pct = BATT_CURVE_PCT[i] - BATT_CURVE_PCT[i - 1];
+      return BATT_CURVE_PCT[i - 1] + (uint8_t)(((uint32_t)(mv - BATT_CURVE_MV[i - 1]) * span_pct) / span_mv);
+    }
+  }
+  return 100;
+}
+
+void MyMesh::loadBattState() {
+  uint8_t buf[4];
+  if (_post_store.readFile(BATT_FILE, buf, sizeof(buf)) == 4 && buf[0] == 'B' && buf[1] == 1) {
+    _batt_warn_on = buf[2] != 0;
+    _batt_warned = buf[3] <= 2 ? buf[3] : 0;
+  }
+}
+
+void MyMesh::saveBattState() {
+  uint8_t buf[4] = { 'B', 1, (uint8_t)(_batt_warn_on ? 1 : 0), _batt_warned };
+  _post_store.writeFileAtomic(BATT_FILE, buf, sizeof(buf));
+}
+
+void MyMesh::checkBattery() {
+  if (!millisHasNowPassed(_next_batt_check)) return;
+  _next_batt_check = futureMillis(BATT_CHECK_MILLIS);
+  if (_post_store.getState() != PostStore::ST_OK) return;
+
+  uint16_t mv = board.getBattMilliVolts();
+  if (mv < BATT_MIN_VALID_MV || mv > BATT_MAX_VALID_MV) return;
+  _batt_avg_mv = _batt_avg_mv ? (uint16_t)(((uint32_t)_batt_avg_mv * 3 + mv) / 4) : mv;   // smooth out TX dips
+  uint8_t pct = battPercent(_batt_avg_mv);
+
+  // re-arm after charging (hysteresis: 10 points above the threshold)
+  uint8_t old = _batt_warned;
+  if (pct >= 60) _batt_warned = 0;
+  else if (pct >= 40 && _batt_warned > 1) _batt_warned = 1;
+  if (_batt_warned != old) saveBattState();
+
+  uint8_t target = pct < 30 ? 2 : pct < 50 ? 1 : 0;
+  if (target <= _batt_warned) { _batt_low_count = 0; return; }
+  if (++_batt_low_count < BATT_CONFIRM) return;
+  _batt_low_count = 0;
+
+  _batt_warned = target;   // a drop straight below 30 % sends only the 30 % warning
+  saveBattState();
+  if (!_batt_warn_on) return;
+  char msg[MAX_POST_TEXT_LEN + 1];
+  snprintf(msg, sizeof(msg), "Akkuwarnung: Akku des Roomservers unter %d %% (%u.%02u V, ca. %d %%). Bitte bald laden.",
+           target == 2 ? 30 : 50, _batt_avg_mv / 1000, (_batt_avg_mv % 1000) / 10, pct);
+  addSystemPost(msg);
+}
+
+// room.batt | room.batt warn on|off | room.batt test
+bool MyMesh::handleBattCommand(char* command, char* reply) {
+  if (strncmp(command, "room.batt", 9) != 0) return false;
+  const char* arg = command + 9;
+  while (*arg == ' ') arg++;
+  uint16_t mv = board.getBattMilliVolts();
+  const char* wname = _batt_warned == 2 ? "30" : _batt_warned == 1 ? "50" : "none";
+  if (*arg == 0) {
+    snprintf(reply, MAX_POST_TEXT_LEN, "batt=%u.%02uV ~%d%% avg=%u.%02uV ~%d%% warned=%s warn=%s",
+      mv / 1000, (mv % 1000) / 10, battPercent(mv),
+      _batt_avg_mv / 1000, (_batt_avg_mv % 1000) / 10, _batt_avg_mv ? battPercent(_batt_avg_mv) : 0,
+      wname, _batt_warn_on ? "on" : "off");
+  } else if (strcmp(arg, "warn on") == 0 || strcmp(arg, "warn off") == 0) {
+    _batt_warn_on = arg[6] == 'n';
+    saveBattState();
+    sprintf(reply, "OK - battery warning %s", _batt_warn_on ? "on" : "off");
+  } else if (strcmp(arg, "test") == 0) {
+    char msg[MAX_POST_TEXT_LEN + 1];
+    snprintf(msg, sizeof(msg), "Test der Akkuwarnung: Akku des Roomservers %u.%02u V, ca. %d %%.",
+             mv / 1000, (mv % 1000) / 10, battPercent(mv));
+    addSystemPost(msg);
+    strcpy(reply, "OK - test warning posted");
+  } else {
+    strcpy(reply, "ERR: room.batt [warn on|off|test]");
+  }
+  return true;
+}
+#endif
 
 void MyMesh::loop() {
   mesh::Mesh::loop();
@@ -1410,6 +1522,9 @@ void MyMesh::loop() {
 
 #if ROOM_PERSIST_ACTIVE
   persistPendingPosts();
+#endif
+#if ROOM_BATT_WARN_ACTIVE
+  checkBattery();
 #endif
 #if ROOM_MEMBERS_ACTIVE
   processNotices();

@@ -112,6 +112,11 @@ struct RepeatStats {
 };
 #endif
 
+#if defined(ROOM_BATT_WARN) && ROOM_BATT_WARN && ROOM_PERSIST_ACTIVE
+// custom.3: battery warning posted to all room members (below 50 % and below 30 %)
+#define ROOM_BATT_WARN_ACTIVE 1
+#endif
+
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
   uint32_t last_millis;
@@ -178,6 +183,18 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   int sortedNeighbours(RoomNeighbour** out, uint8_t order_by);
   int handleNeighboursReq(const uint8_t* payload, size_t payload_len);
   bool handleRepeatCommand(char* command, char* reply);
+#endif
+#if ROOM_BATT_WARN_ACTIVE
+  uint16_t _batt_avg_mv;        // smoothed battery voltage, 0 = no valid reading yet
+  uint8_t _batt_warned;         // 0 = none, 1 = below 50 % sent, 2 = below 30 % sent
+  uint8_t _batt_low_count;      // consecutive checks below the next threshold
+  bool _batt_warn_on;
+  unsigned long _next_batt_check;
+  void loadBattState();
+  void saveBattState();
+  void checkBattery();
+  bool handleBattCommand(char* command, char* reply);
+  static uint8_t battPercent(uint16_t mv);
 #endif
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
