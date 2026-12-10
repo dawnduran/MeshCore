@@ -90,6 +90,28 @@ struct PostInfo {
   char text[MAX_POST_TEXT_LEN+1];
 };
 
+#if defined(ROOM_REPEATER) && ROOM_REPEATER
+// custom.3: room server that also forwards packets like a repeater
+#define ROOM_REPEATER_ACTIVE 1
+#ifndef ROOM_MAX_NEIGHBOURS
+  #define ROOM_MAX_NEIGHBOURS  50
+#endif
+struct RoomNeighbour {
+  mesh::Identity id;
+  uint32_t advert_timestamp;
+  uint32_t heard_timestamp;
+  int8_t snr;   // multiplied by 4
+};
+struct RepeatStats {
+  uint32_t allowed;        // packets handed to the mesh for retransmission
+  uint32_t drop_disabled;  // repeat off
+  uint32_t drop_hops;      // flood hop limit
+  uint32_t drop_region;    // unknown/denied region (transport code)
+  uint32_t drop_loop;      // loop detected
+  uint16_t max_queue;      // highest outbound queue length seen
+};
+#endif
+
 class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   FILESYSTEM* _fs;
   uint32_t last_millis;
@@ -148,6 +170,15 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t _notice_acks[4];
   uint8_t _notice_ack_idx;
 #endif
+#if ROOM_REPEATER_ACTIVE
+  RoomNeighbour _neighbours[ROOM_MAX_NEIGHBOURS];
+  RepeatStats _rstats;
+  void putNeighbour(const mesh::Identity& id, uint32_t timestamp, float snr);
+  bool isLooped(const mesh::Packet* packet, const uint8_t max_counters[]);
+  int sortedNeighbours(RoomNeighbour** out, uint8_t order_by);
+  int handleNeighboursReq(const uint8_t* payload, size_t payload_len);
+  bool handleRepeatCommand(char* command, char* reply);
+#endif
   RegionEntry* load_stack[8];
   RegionEntry* recv_pkt_region;
   TransportKey default_scope;
@@ -204,8 +235,10 @@ protected:
   void onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_idx, const uint8_t* secret, uint8_t* data, size_t len) override;
   bool onPeerPathRecv(mesh::Packet* packet, int sender_idx, const uint8_t* secret, uint8_t* path, uint8_t path_len, uint8_t extra_type, uint8_t* extra, uint8_t extra_len) override;
   void onAckRecv(mesh::Packet* packet, uint32_t ack_crc) override;
-#if ROOM_MEMBERS_ACTIVE
+#if ROOM_MEMBERS_ACTIVE || ROOM_REPEATER_ACTIVE
   void onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp, const uint8_t* app_data, size_t app_data_len) override;
+#endif
+#if ROOM_MEMBERS_ACTIVE
   bool handleMemberChatCommand(ClientInfo* client, const char* text);
   void queueNotice(const uint8_t* pub_key, const char* text);
   void processNotices();
@@ -265,9 +298,14 @@ public:
   void setTxPower(int8_t power_dbm) override;
   bool setRxBoostedGain(bool enable) override;
 
+#if ROOM_REPEATER_ACTIVE
+  void formatNeighborsReply(char *reply) override;
+  void removeNeighbor(const uint8_t* pubkey, int key_len) override;
+#else
   void formatNeighborsReply(char *reply) override {
     strcpy(reply, "not supported");
   }
+#endif
   void formatStatsReply(char *reply) override;
   void formatRadioStatsReply(char *reply) override;
   void formatPacketStatsReply(char *reply) override;

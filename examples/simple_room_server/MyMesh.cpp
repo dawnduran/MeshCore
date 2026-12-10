@@ -18,6 +18,7 @@
 #define REQ_TYPE_KEEP_ALIVE         0x02
 #define REQ_TYPE_GET_TELEMETRY_DATA 0x03
 #define REQ_TYPE_GET_ACCESS_LIST    0x05
+#define REQ_TYPE_GET_NEIGHBOURS     0x06
 
 #define RESP_SERVER_LOGIN_OK        0 // response to ANON_REQ
 
@@ -208,6 +209,11 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     memcpy(&reply_data[4], telemetry.getBuffer(), tlen);
     return 4 + tlen; // reply_len
   }
+#if ROOM_REPEATER_ACTIVE
+  if (payload[0] == REQ_TYPE_GET_NEIGHBOURS && sender->isAdmin()) {
+    return handleNeighboursReq(payload, payload_len);
+  }
+#endif
   if (payload[0] == REQ_TYPE_GET_ACCESS_LIST && sender->isAdmin()) {
     uint8_t res1 = payload[1];   // reserved for future  (extra query params)
     uint8_t res2 = payload[2];
@@ -306,6 +312,175 @@ uint32_t MyMesh::getDirectRetransmitDelay(const mesh::Packet *packet) {
   return getRNG()->nextInt(0, 5*t + 1);
 }
 
+#if ROOM_REPEATER_ACTIVE
+// custom.3: same forwarding rules as examples/simple_repeater (region check + loop detection)
+static uint8_t max_loop_minimal[] =  { 0, /* 1-byte */  4, /* 2-byte */  2, /* 3-byte */  1 };
+static uint8_t max_loop_moderate[] = { 0, /* 1-byte */  2, /* 2-byte */  1, /* 3-byte */  1 };
+static uint8_t max_loop_strict[] =   { 0, /* 1-byte */  1, /* 2-byte */  1, /* 3-byte */  1 };
+
+bool MyMesh::isLooped(const mesh::Packet* packet, const uint8_t max_counters[]) {
+  uint8_t hash_size = packet->getPathHashSize();
+  uint8_t hash_count = packet->getPathHashCount();
+  uint8_t n = 0;
+  const uint8_t* path = packet->path;
+  while (hash_count > 0) {      // count how many times this node is already in the path
+    if (self_id.isHashMatch(path, hash_size)) n++;
+    hash_count--;
+    path += hash_size;
+  }
+  return n >= max_counters[hash_size];
+}
+
+bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
+  if (_prefs.disable_fwd) { _rstats.drop_disabled++; return false; }
+  if (packet->isRouteFlood()
+      && mesh::isFloodHopLimitExceeded(packet, _prefs.flood_max, _prefs.flood_max_unscoped, _prefs.flood_max_advert)) {
+    _rstats.drop_hops++;
+    return false;
+  }
+  if (packet->isRouteFlood() && recv_pkt_region == NULL) {   // unknown transport code, or wildcard denied
+    _rstats.drop_region++;
+    return false;
+  }
+  if (packet->isRouteFlood() && _prefs.loop_detect != LOOP_DETECT_OFF) {
+    const uint8_t* maximums;
+    if (_prefs.loop_detect == LOOP_DETECT_MINIMAL) {
+      maximums = max_loop_minimal;
+    } else if (_prefs.loop_detect == LOOP_DETECT_MODERATE) {
+      maximums = max_loop_moderate;
+    } else {
+      maximums = max_loop_strict;
+    }
+    if (isLooped(packet, maximums)) { _rstats.drop_loop++; return false; }
+  }
+  _rstats.allowed++;
+  uint16_t q = _mgr->getOutboundTotal();
+  if (q > _rstats.max_queue) _rstats.max_queue = q;
+  return true;
+}
+
+void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
+  uint32_t oldest_timestamp = 0xFFFFFFFF;
+  RoomNeighbour *neighbour = &_neighbours[0];
+  for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) {
+    if (id.matches(_neighbours[i].id)) { neighbour = &_neighbours[i]; break; }
+    if (_neighbours[i].heard_timestamp < oldest_timestamp) {
+      neighbour = &_neighbours[i];
+      oldest_timestamp = neighbour->heard_timestamp;
+    }
+  }
+  neighbour->id = id;
+  neighbour->advert_timestamp = timestamp;
+  neighbour->heard_timestamp = getRTCClock()->getCurrentTime();
+  if (neighbour->heard_timestamp == 0) neighbour->heard_timestamp = 1;   // 0 marks an empty slot
+  neighbour->snr = (int8_t)(snr * 4);
+}
+
+int MyMesh::sortedNeighbours(RoomNeighbour** out, uint8_t order_by) {
+  int n = 0;
+  for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) {
+    if (_neighbours[i].heard_timestamp > 0) out[n++] = &_neighbours[i];
+  }
+  if (order_by == 1) {
+    std::sort(out, out + n, [](const RoomNeighbour* a, const RoomNeighbour* b) { return a->heard_timestamp < b->heard_timestamp; });
+  } else if (order_by == 2) {
+    std::sort(out, out + n, [](const RoomNeighbour* a, const RoomNeighbour* b) { return a->snr > b->snr; });
+  } else if (order_by == 3) {
+    std::sort(out, out + n, [](const RoomNeighbour* a, const RoomNeighbour* b) { return a->snr < b->snr; });
+  } else {
+    std::sort(out, out + n, [](const RoomNeighbour* a, const RoomNeighbour* b) { return a->heard_timestamp > b->heard_timestamp; });
+  }
+  return n;
+}
+
+// same wire format as simple_repeater REQ_TYPE_GET_NEIGHBOURS (version 0), so the official app can show it
+int MyMesh::handleNeighboursReq(const uint8_t* payload, size_t payload_len) {
+  if (payload_len < 7 || payload[1] != 0) return 0;
+  uint8_t count = payload[2];
+  uint16_t offset;
+  memcpy(&offset, &payload[3], 2);
+  uint8_t order_by = payload[5];
+  uint8_t prefix_len = payload[6];
+  if (prefix_len > PUB_KEY_SIZE) prefix_len = PUB_KEY_SIZE;
+
+  RoomNeighbour* sorted[ROOM_MAX_NEIGHBOURS];
+  int16_t total = sortedNeighbours(sorted, order_by);
+
+  int reply_offset = 4;
+  int16_t results_count = 0;
+  int results_offset = 0;
+  uint8_t results[130];
+  uint32_t now = getRTCClock()->getCurrentTime();
+  for (int index = 0; index < count && index + offset < total; index++) {
+    int entry_size = prefix_len + 4 + 1;
+    if (results_offset + entry_size > (int)sizeof(results)) break;
+    RoomNeighbour* nb = sorted[index + offset];
+    uint32_t secs_ago = now - nb->heard_timestamp;
+    memcpy(&results[results_offset], nb->id.pub_key, prefix_len); results_offset += prefix_len;
+    memcpy(&results[results_offset], &secs_ago, 4); results_offset += 4;
+    memcpy(&results[results_offset], &nb->snr, 1); results_offset += 1;
+    results_count++;
+  }
+  memcpy(&reply_data[reply_offset], &total, 2); reply_offset += 2;
+  memcpy(&reply_data[reply_offset], &results_count, 2); reply_offset += 2;
+  memcpy(&reply_data[reply_offset], results, results_offset); reply_offset += results_offset;
+  return reply_offset;
+}
+
+void MyMesh::formatNeighborsReply(char *reply) {
+  char *dp = reply;
+  RoomNeighbour* sorted[ROOM_MAX_NEIGHBOURS];
+  int n = sortedNeighbours(sorted, 0);
+  uint32_t now = getRTCClock()->getCurrentTime();
+  for (int i = 0; i < n && dp - reply < 134; i++) {
+    if (i > 0) *dp++ = '\n';
+    char hex[10];
+    mesh::Utils::toHex(hex, sorted[i]->id.pub_key, 4);
+    sprintf(dp, "%s:%lu:%d", hex, (unsigned long)(now - sorted[i]->heard_timestamp), sorted[i]->snr);
+    while (*dp) dp++;
+  }
+  if (dp == reply) { strcpy(dp, "-none-"); dp += 6; }
+  *dp = 0;
+}
+
+void MyMesh::removeNeighbor(const uint8_t *pubkey, int key_len) {
+  for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) {
+    if (memcmp(_neighbours[i].id.pub_key, pubkey, key_len) == 0) _neighbours[i] = RoomNeighbour();
+  }
+}
+
+static const char* loopName(uint8_t m) {
+  return m == LOOP_DETECT_OFF ? "off" : m == LOOP_DETECT_MINIMAL ? "minimal" : m == LOOP_DETECT_MODERATE ? "moderate" : "strict";
+}
+
+// "set repeat on|off" (re-enabled) and "room.repeat" (status + counters)
+bool MyMesh::handleRepeatCommand(char* command, char* reply) {
+  if (memcmp(command, "set repeat on", 13) == 0) {
+    _prefs.disable_fwd = 0;
+    if (_prefs.loop_detect == LOOP_DETECT_OFF) _prefs.loop_detect = LOOP_DETECT_MINIMAL;   // repeater default
+    savePrefs();
+    sprintf(reply, "OK - repeat is now ON (loop.detect=%s)", loopName(_prefs.loop_detect));
+    return true;
+  }
+  if (memcmp(command, "set repeat off", 14) == 0) {
+    _prefs.disable_fwd = 1;
+    savePrefs();
+    strcpy(reply, "OK - repeat is now OFF");
+    return true;
+  }
+  if (strcmp(command, "room.repeat") == 0) {
+    int nb = 0;
+    for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) if (_neighbours[i].heard_timestamp > 0) nb++;
+    snprintf(reply, MAX_POST_TEXT_LEN, "repeat=%s loop=%s fwd=%lu drop: off=%lu hops=%lu region=%lu loop=%lu q=%u/%u nb=%d",
+      _prefs.disable_fwd ? "off" : "on", loopName(_prefs.loop_detect),
+      (unsigned long)_rstats.allowed, (unsigned long)_rstats.drop_disabled, (unsigned long)_rstats.drop_hops,
+      (unsigned long)_rstats.drop_region, (unsigned long)_rstats.drop_loop,
+      (unsigned)_mgr->getOutboundTotal(), (unsigned)_rstats.max_queue, nb);
+    return true;
+  }
+  return false;
+}
+#else
 bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   if (_prefs.disable_fwd) return false;
   if (packet->isRouteFlood()
@@ -314,6 +489,7 @@ bool MyMesh::allowPacketForward(const mesh::Packet *packet) {
   }
   return true;
 }
+#endif
 
 mesh::DispatcherAction MyMesh::onRecvPacket(mesh::Packet* pkt) {
   if (pkt->getRouteType() == ROUTE_TYPE_TRANSPORT_FLOOD) {
@@ -714,6 +890,10 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   dirty_contacts_expiry = 0;
   _logging = false;
   region_load_active = false;
+#if ROOM_REPEATER_ACTIVE
+  for (int i = 0; i < ROOM_MAX_NEIGHBOURS; i++) _neighbours[i] = RoomNeighbour();
+  memset(&_rstats, 0, sizeof(_rstats));
+#endif
   set_radio_at = revert_radio_at = 0;
   recv_pkt_region = NULL;
 
@@ -1136,8 +1316,13 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       addSystemPost(msg);
       snprintf(reply, MAX_POST_TEXT_LEN, "OK");
     }
+#if ROOM_REPEATER_ACTIVE
+  } else if (handleRepeatCommand(command, reply)) {
+    // custom.3: set repeat on|off, room.repeat
+#else
   } else if (memcmp(command, "set repeat on", 13) == 0) {
     strcpy(reply, "ERR - repeat now deprecated");
+#endif
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1759,14 +1944,22 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
 }
 #endif
 
-#if ROOM_MEMBERS_ACTIVE
-// automatic: remember the companion's advertised name for members we know (never creates entries)
+#if ROOM_MEMBERS_ACTIVE || ROOM_REPEATER_ACTIVE
 void MyMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32_t timestamp,
                           const uint8_t* app_data, size_t app_data_len) {
   mesh::Mesh::onAdvertRecv(packet, id, timestamp, app_data, app_data_len);   // chain to super impl
+  AdvertDataParser parser(app_data, app_data_len);
+#if ROOM_REPEATER_ACTIVE
+  // like simple_repeater: zero-hop adverts of repeaters (not via 'Share', i.e. transport codes {0,0}) are neighbours
+  bool is_share = packet->hasTransportCodes() && packet->transport_codes[0] == 0 && packet->transport_codes[1] == 0;
+  if (packet->getPathHashCount() == 0 && !is_share && parser.isValid() && parser.getType() == ADV_TYPE_REPEATER) {
+    putNeighbour(id, timestamp, packet->getSNR());
+  }
+#endif
+#if ROOM_MEMBERS_ACTIVE
+  // automatic: remember the companion's advertised name for members we know (never creates entries)
   MemberRecord* m = _members.find(id.pub_key);
   if (m == NULL) return;
-  AdvertDataParser parser(app_data, app_data_len);
   if (!parser.isValid() || !parser.hasName()) return;
   char name[MEMBER_DEVNAME_SIZE];
   StrHelper::strncpy(name, parser.getName(), sizeof(name));
@@ -1775,7 +1968,11 @@ void MyMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id, uint32
     strcpy(m->device_name, name);
     _members.markDirty();   // written with the next lazy save
   }
+#endif
 }
+#endif
+
+#if ROOM_MEMBERS_ACTIVE
 
 // Member chat commands, typed as a normal room message in the official app.
 // Returns false for anything that is not a known command (then it is posted as usual).
