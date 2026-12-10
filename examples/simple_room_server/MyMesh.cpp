@@ -804,8 +804,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
     for (int i = 0; i < acl.getNumClients(); i++) {
       ClientInfo* c = acl.getClientByIdx(i);
       if ((c->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) continue;
-      if (_members.find(c->id.pub_key)) continue;
-      MemberRecord* m = _members.getOrCreate(c->id.pub_key, 0);   // first_seen unknown
+      MemberRecord* m = _members.find(c->id.pub_key);
+      if (m && (m->flags & MF_EXPLICIT)) continue;              // admin-configured: register is authoritative
+      if (m == NULL) m = _members.getOrCreate(c->id.pub_key, 0);   // first_seen unknown
       if (m) {
         m->role = c->permissions & PERM_ACL_ROLE_MASK;
         m->flags |= MF_EXPLICIT;
@@ -1448,6 +1449,10 @@ void MyMesh::touchMember(const uint8_t* pub_key, bool posted) {
   MemberRecord* m = _members.getOrCreate(pub_key, now);
   if (m == NULL) return;   // register full of configured members: statistics not kept for this one
   m->last_activity = now;
+  if (!(m->flags & MF_EXPLICIT)) {   // not admin-configured: mirror the role the member actually has
+    ClientInfo* c = acl.getClient(pub_key, PUB_KEY_SIZE);
+    if (c) m->role = c->permissions & PERM_ACL_ROLE_MASK;
+  }
   if (posted) {
     m->post_count++;
     m->last_post_ts = now;
@@ -1493,7 +1498,7 @@ void MyMesh::printMemberLine(Print& out, MemberRecord* m) {
   snprintf(line, sizeof(line), "%02X%02X%02X%02X %-23s %-23s %-5s %c%c%c%c%c posts=%u last=%s first=%s %s\r\n",
            m->pub_key[0], m->pub_key[1], m->pub_key[2], m->pub_key[3], m->alias[0] ? m->alias : "-",
            m->device_name[0] ? m->device_name : "-",
-           roleName(m->role),
+           roleName(c ? c->permissions : m->role),   // effective role (ACL), else register
            (m->flags & MF_BLOCKED) ? 'B' : '.', (m->flags & MF_EXPLICIT) ? 'X' : '.',
            (m->flags & MF_HAS_PW) ? 'P' : '.', (m->flags & MF_NO_SHARED) ? 'N' : '.',
            (m->flags & MF_ALIAS_LOCKED) ? 'L' : '.',
@@ -1656,7 +1661,7 @@ bool MyMesh::handleMemberCommand(char* command, char* reply) {
     fmtTime(last, sizeof(last), m->last_activity);
     fmtTime(first, sizeof(first), m->first_seen);
     fmtTime(lp, sizeof(lp), m->last_post_ts);
-    snprintf(reply, 150, "%s '%s' dev='%s' %s%s%s%s posts=%u lastpost=%s last=%s first=%s %s", kp, m->alias, m->device_name, roleName(m->role),
+    snprintf(reply, 150, "%s '%s' dev='%s' %s%s%s%s posts=%u lastpost=%s last=%s first=%s %s", kp, m->alias, m->device_name, roleName(c ? c->permissions : m->role),
              (m->flags & MF_BLOCKED) ? " BLOCKED" : "", (m->flags & MF_HAS_PW) ? " ownpw" : "",
              (m->flags & MF_NO_SHARED) ? " noshared" : "", m->post_count, lp, last, first, c ? "acl" : "-");
     return true;
