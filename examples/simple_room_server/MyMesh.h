@@ -144,6 +144,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   uint32_t _next_seq;          // sequence number for the next post (== total posts ever stored)
   uint32_t _persisted_seq;     // all posts with seq < this have been handed to the store
   unsigned long _next_clock_save;
+  uint32_t _clock_fwd_secs;     // last automatic forward correction by an admin login (0 = none)
   uint32_t _confirm_code;      // one-time code for destructive store commands
   unsigned long _confirm_expiry;
   uint8_t _confirm_action;

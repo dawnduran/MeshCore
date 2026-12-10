@@ -580,6 +580,19 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
     }
+#if ROOM_PERSIST_ACTIVE
+    // custom.3: after a power-off/reflash the clock resumes from the last checkpoint and lags behind
+    // by the time the device was off. An admin login carries the admin phone's time: move the clock
+    // FORWARD only (never back, post order stays intact), if it lags more than 60 s and less than a year.
+    if (client->isAdmin()) {
+      uint32_t now_ts = getRTCClock()->getCurrentTime();
+      if (sender_timestamp > now_ts + 60 && sender_timestamp < now_ts + 366UL * 86400UL) {
+        getRTCClock()->setCurrentTime(sender_timestamp);
+        _post_store.saveClock(sender_timestamp);
+        _clock_fwd_secs = sender_timestamp - now_ts;
+      }
+    }
+#endif
     client->last_activity = getRTCClock()->getCurrentTime();
 #if ROOM_MEMBERS_ACTIVE
     touchMember(sender.pub_key, false);
@@ -961,6 +974,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 #if ROOM_PERSIST_ACTIVE
   _next_seq = _persisted_seq = 0;
   _next_clock_save = 0;
+  _clock_fwd_secs = 0;
   _confirm_code = 0;
   _confirm_expiry = 0;
   _confirm_action = 0;
@@ -1427,10 +1441,14 @@ bool MyMesh::handleBattCommand(char* command, char* reply) {
   uint16_t mv = board.getBattMilliVolts();
   const char* wname = _batt_warned == 2 ? "30" : _batt_warned == 1 ? "50" : "none";
   if (*arg == 0) {
-    snprintf(reply, MAX_POST_TEXT_LEN, "batt=%u.%02uV ~%d%% avg=%u.%02uV ~%d%% warned=%s warn=%s",
-      mv / 1000, (mv % 1000) / 10, battPercent(mv),
-      _batt_avg_mv / 1000, (_batt_avg_mv % 1000) / 10, _batt_avg_mv ? battPercent(_batt_avg_mv) : 0,
-      wname, _batt_warn_on ? "on" : "off");
+    char avg[40];
+    if (_batt_avg_mv) {
+      snprintf(avg, sizeof(avg), "%u.%02uV ~%d%%", _batt_avg_mv / 1000, (_batt_avg_mv % 1000) / 10, battPercent(_batt_avg_mv));
+    } else {
+      strcpy(avg, "n/a (first check 2 min after boot)");
+    }
+    snprintf(reply, MAX_POST_TEXT_LEN, "batt=%u.%02uV ~%d%% avg=%s warned=%s warn=%s",
+      mv / 1000, (mv % 1000) / 10, battPercent(mv), avg, wname, _batt_warn_on ? "on" : "off");
   } else if (strcmp(arg, "warn on") == 0 || strcmp(arg, "warn off") == 0) {
     _batt_warn_on = arg[6] == 'n';
     saveBattState();
@@ -1607,6 +1625,12 @@ void MyMesh::persistPendingPosts() {
 }
 
 bool MyMesh::handleStoreCommand(char* command, char* reply) {
+  if (strcmp(command, "room.clock") == 0) {
+    DateTime dt = DateTime(getRTCClock()->getCurrentTime());
+    sprintf(reply, "%02d:%02d:%02d %d.%d.%d UTC, last auto-correction by admin login: +%lus",
+            dt.hour(), dt.minute(), dt.second(), dt.day(), dt.month(), dt.year(), (unsigned long)_clock_fwd_secs);
+    return true;
+  }
   if (strcmp(command, "room.store") == 0) {
     int used = 0;
     for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) if (posts[k].post_timestamp) used++;
