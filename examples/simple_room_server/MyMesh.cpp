@@ -25,6 +25,13 @@
 
 #define LAZY_CONTACTS_WRITE_DELAY    5000
 
+#ifndef MEMBER_CHAT_SAVE_GAP_MILLIS
+  #define MEMBER_CHAT_SAVE_GAP_MILLIS  10000   // custom.7b: min gap between flash writes caused by '/name', '/passwd'
+#endif
+#ifndef MEMBER_CHAT_NEW_PER_HOUR
+  #define MEMBER_CHAT_NEW_PER_HOUR     10      // custom.7b: new non-evictable register entries per hour via chat commands
+#endif
+
 struct ServerStats {
   uint16_t batt_milli_volts;
   uint16_t curr_tx_queue_len;
@@ -1056,7 +1063,9 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 #endif
     client->last_activity = getRTCClock()->getCurrentTime();
 #if ROOM_MEMBERS_ACTIVE
-    touchMember(sender.pub_key, false);
+    // custom.7b: guests (wrong password with allow_read_only) get no register entry, so unknown keys
+    // cannot push real members' statistics out of the register
+    if ((client->permissions & PERM_ACL_ROLE_MASK) != PERM_ACL_GUEST) touchMember(sender.pub_key, false);
 #endif
     noteLogin(packet, sender.pub_key, LOGIN_OK);
 
@@ -1470,6 +1479,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 #if ROOM_MEMBERS_ACTIVE
   s_self = this;
   _next_member_save = 0;
+  _member_chat_save_next = 0;
+  _member_new_window = 0;
+  _member_new_count = 0;
   memset(_notices, 0, sizeof(_notices));
   memset(_notice_acks, 0, sizeof(_notice_acks));
   _notice_ack_idx = 0;
@@ -2914,9 +2926,26 @@ bool MyMesh::handleMemberChatCommand(ClientInfo* client, const char* text) {
   if (!(is_help || is_name || is_pw || is_who || is_reset)) return false;
 
   uint32_t now = getRTCClock()->getCurrentTime();
-  MemberRecord* m = _members.getOrCreate(client->id.pub_key, now);
+  MemberRecord* m = _members.find(client->id.pub_key);   // '/help' and '/whoami' never create an entry
+  bool was_kept = m && memberKept(m);
+  const char* refuse = NULL;
+  if (is_name || is_pw) {
+    // custom.7b: only logged-in members may change register entries (defence in depth, guests and
+    // blocked keys are already filtered in onPeerDataRecv), and the number of entries that can never
+    // be evicted grows by at most MEMBER_CHAT_NEW_PER_HOUR, so keys holding only the public room
+    // password cannot fill the register in one go
+    if ((client->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST || isBlockedKey(client->id.pub_key)) {
+      refuse = "Nur fuer angemeldete Mitglieder.";
+    } else if (!was_kept && !client->isAdmin() && !chatNewMemberAllowed()) {
+      refuse = "Gerade zu viele neue Teilnehmer, bitte spaeter nochmal versuchen.";
+    } else if (m == NULL && (m = _members.getOrCreate(client->id.pub_key, now)) == NULL) {
+      refuse = "Teilnehmerliste ist voll, bitte Admin fragen.";
+    }
+  }
 
-  if (is_help) {
+  if (refuse) {
+    StrHelper::strncpy(reply, refuse, sizeof(reply));
+  } else if (is_help) {
     if (client->isAdmin()) {
       StrHelper::strncpy(reply, "Befehle: /name <Name> | /passwd <neu> | /whoami | /help | Admin: /resetpass <Name> [neu] (oder /<Name> resetpass)", sizeof(reply));
     } else {
@@ -2948,8 +2977,6 @@ bool MyMesh::handleMemberChatCommand(ClientInfo* client, const char* text) {
       }
       _members.save();
     }
-  } else if (m == NULL) {
-    StrHelper::strncpy(reply, "Teilnehmerliste ist voll, bitte Admin fragen.", sizeof(reply));
   } else if (is_name) {
     char buf[MEMBER_ALIAS_SIZE + 8];
     StrHelper::strncpy(buf, arg, sizeof(buf));
@@ -2958,14 +2985,14 @@ bool MyMesh::handleMemberChatCommand(ClientInfo* client, const char* text) {
     if (m->flags & MF_ALIAS_LOCKED) {
       snprintf(reply, sizeof(reply), "Dein Name '%s' wurde vom Admin festgelegt.", m->alias);
     } else if (len == 0) {
-      m->alias[0] = 0; _members.save();
+      m->alias[0] = 0; saveMembersFromChat(!was_kept && memberKept(m));
       StrHelper::strncpy(reply, "Name entfernt.", sizeof(reply));
     } else if (len >= MEMBER_ALIAS_SIZE || !MemberStore::isValidAlias(buf)) {
       StrHelper::strncpy(reply, "Name ungueltig: 1-23 Zeichen, ohne , ; \" \\ < > &", sizeof(reply));
     } else if (_members.aliasTaken(buf, m) || strcasecmp(buf, _prefs.node_name) == 0) {
       snprintf(reply, sizeof(reply), "Der Name '%s' ist schon vergeben.", buf);
     } else {
-      strcpy(m->alias, buf); _members.save();
+      strcpy(m->alias, buf); saveMembersFromChat(!was_kept && memberKept(m));
       snprintf(reply, sizeof(reply), "Dein Name ist jetzt '%s'.", m->alias);
     }
   } else if (is_pw) {
@@ -2982,17 +3009,43 @@ bool MyMesh::handleMemberChatCommand(ClientInfo* client, const char* text) {
       uint8_t role = client->permissions & PERM_ACL_ROLE_MASK;
       if (role == PERM_ACL_GUEST) role = PERM_ACL_READ_ONLY;
       if (!client->isAdmin()) m->role = role;   // keep the current access, now bound to the own password
-      _members.save();
+      saveMembersFromChat(!was_kept && memberKept(m));
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);   // persist ACL entry
       StrHelper::strncpy(reply, "Passwort gesetzt. Melde dich ab jetzt damit an; das Raum-Passwort gilt fuer dich nicht mehr.", sizeof(reply));
     }
   } else {   // whoami
     snprintf(reply, sizeof(reply), "Name: %s | Geraet: %s | Rolle: %s | Posts: %u | eigenes Passwort: %s",
-             m->alias[0] ? m->alias : "-", m->device_name[0] ? m->device_name : "-",
-             roleName(client->permissions), m->post_count, (m->flags & MF_HAS_PW) ? "ja" : "nein");
+             (m && m->alias[0]) ? m->alias : "-", (m && m->device_name[0]) ? m->device_name : "-",
+             roleName(client->permissions), m ? m->post_count : 0, (m && (m->flags & MF_HAS_PW)) ? "ja" : "nein");
   }
   queueNotice(client->id.pub_key, reply);
   return true;
+}
+
+// same rule as MemberStore::getOrCreate(): such entries are never evicted to make room
+bool MyMesh::memberKept(const MemberRecord* m) {
+  return (m->flags & (MF_EXPLICIT | MF_BLOCKED | MF_HAS_PW | MF_ALIAS_LOCKED)) || m->alias[0];
+}
+
+bool MyMesh::chatNewMemberAllowed() {
+  if (millisHasNowPassed(_member_new_window)) {
+    _member_new_window = futureMillis(3600UL * 1000UL);
+    _member_new_count = 0;
+  }
+  return _member_new_count < MEMBER_CHAT_NEW_PER_HOUR;
+}
+
+// flash writes from chat commands: at most one per MEMBER_CHAT_SAVE_GAP_MILLIS, later changes are
+// written by the periodic save in loop() once the gap is over
+void MyMesh::saveMembersFromChat(bool new_kept) {
+  if (new_kept && _member_new_count < 255) _member_new_count++;
+  if (millisHasNowPassed(_member_chat_save_next)) {
+    _members.save();
+    _member_chat_save_next = futureMillis(MEMBER_CHAT_SAVE_GAP_MILLIS);
+  } else {
+    _members.markDirty();
+    if ((long)(_next_member_save - _member_chat_save_next) > 0) _next_member_save = _member_chat_save_next;
+  }
 }
 
 void MyMesh::queueNotice(const uint8_t* pub_key, const char* text) {

@@ -181,6 +181,12 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   // custom.2: participant register
   MemberStore _members;
   unsigned long _next_member_save;
+  unsigned long _member_chat_save_next;   // custom.7b: earliest flash write from a member chat command
+  unsigned long _member_new_window;       // end of the current MEMBER_CHAT_NEW_PER_HOUR window
+  uint8_t _member_new_count;
+  bool memberKept(const MemberRecord* m);
+  bool chatNewMemberAllowed();
+  void saveMembersFromChat(bool new_kept);
   static MyMesh* s_self;
   bool isExplicitMember(const ClientInfo* c);
   bool isBlockedKey(const uint8_t* pub_key);
