@@ -767,8 +767,9 @@ void MyMesh::rptOnAnonDataRecv(mesh::Packet* packet, const uint8_t* secret, cons
       perms = client->permissions;          // blank password: already logged in (this boot)
     } else if (strcmp(pw, _prefs.password) == 0) {
       perms = PERM_ACL_ADMIN;
-    } else if (pw[0] != 0 && (strcmp(pw, _prefs.guest_password) == 0
-               || (_prefs.ro_password[0] && strcmp(pw, _prefs.ro_password) == 0))) {
+    } else if (pw[0] != 0 && _prefs.ro_password[0] && strcmp(pw, _prefs.ro_password) == 0) {
+      // custom.7c: only the explicitly set 'ro.password' (blank by default). The guest password is the
+      // public room password here, it must not open the repeater.
       perms = PERM_ACL_GUEST;               // status / telemetry / neighbours only
     } else {
       return;   // wrong password: no answer

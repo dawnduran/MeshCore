@@ -38,6 +38,8 @@ pio run -e RAK_4631_room_server_ethernet_custom -t create_uf2
   REPEATER adverts, forwarding hash, node discovery (`discover.neighbors`), shown as a repeater in the apps.
 - Remote admin via the repeater contact: login, status (RepeaterStats), neighbours, telemetry, owner info,
   anonymous regions/owner/basic requests, CLI (commands on `prv.key` are refused there).
+  Non-admin logins at the repeater contact need `set ro.password <pw>` (blank by default = admin only);
+  the room password is not accepted there.
 - `set repeat on|off`, `room.repeat`, `repeater.info`, `get/set repeater.name`, `get repeater.key`, `repeater.advert`.
 
 **Battery and clock (custom.3)**
