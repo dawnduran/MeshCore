@@ -42,7 +42,7 @@ static bool eth_check_admin_password(const char* pw) {
 static char ethernet_command[MAX_POST_TEXT_LEN+1];
 #endif
 #if defined(ETHERNET_ENABLED) && defined(ETHERNET_NET_CONFIG)
-static void eth_on_network_time(uint32_t epoch) { the_mesh.applyNetworkTime(epoch); }
+static const char* eth_on_network_time(uint32_t epoch) { return the_mesh.applyNetworkTime(epoch); }
 #endif
 #if defined(ETHERNET_ENABLED) && defined(ETHERNET_WEB)
   #include "WebUI.h"

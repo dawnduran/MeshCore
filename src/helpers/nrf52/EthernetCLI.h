@@ -36,8 +36,10 @@ static volatile bool ethernet_running = false;
 // application before ethernet_start_task(); IP changes take effect after a reboot.
 #include <helpers/nrf52/EthernetNetConfig.h>
 #include <Dns.h>
+#include <helpers/SntpCheck.h>
 static EthNetConfig ethernet_cfg;
-typedef void (*EthernetTimeCallback)(uint32_t epoch_secs);
+// returns NULL if the time was accepted, else the reason why not (shown by ntp.status)
+typedef const char* (*EthernetTimeCallback)(uint32_t epoch_secs);
 static EthernetTimeCallback ethernet_on_time = NULL;
 static EthernetUDP ethernet_ntp_udp;
 static bool ethernet_ntp_waiting = false;
@@ -48,6 +50,7 @@ static unsigned long ethernet_ntp_ip_at = 0;       // when the host name was res
 static uint32_t ethernet_ntp_last_ok = 0;          // epoch of the last good answer
 static unsigned long ethernet_ntp_last_ok_ms = 0;
 static const char* ethernet_ntp_last_err = "not yet";
+static uint8_t ethernet_ntp_xmt[8];                // random transmit timestamp of the pending request
 #define ETHERNET_NTP_INTERVAL_MS   (6UL * 3600UL * 1000UL)
 #define ETHERNET_NTP_RETRY_MS      (5UL * 60UL * 1000UL)
 #define ETHERNET_NTP_TIMEOUT_MS    3000UL
@@ -210,24 +213,43 @@ static void ethernet_ntp_loop() {
   if (!ethernet_cfg.ntp_on) return;
   if (ethernet_ntp_waiting) {
     int n = ethernet_ntp_udp.parsePacket();
-    if (n >= 48) {
-      uint8_t buf[48];
-      ethernet_ntp_udp.read(buf, 48);
-      ethernet_ntp_udp.stop();
-      ethernet_ntp_waiting = false;
-      uint8_t mode = buf[0] & 0x07, leap = buf[0] >> 6, stratum = buf[1];
-      uint32_t secs = ((uint32_t)buf[40] << 24) | ((uint32_t)buf[41] << 16) | ((uint32_t)buf[42] << 8) | buf[43];
-      if ((mode == 4 || mode == 5) && leap != 3 && stratum >= 1 && stratum <= 15 && secs > 2208988800UL) {
-        uint32_t epoch = secs - 2208988800UL;
-        if (((uint32_t)buf[44] & 0x80) != 0) epoch++;   // round by the fraction
-        ethernet_ntp_last_ok = epoch;
-        ethernet_ntp_last_ok_ms = millis();
-        ethernet_ntp_last_err = "ok";
-        if (ethernet_on_time) ethernet_on_time(epoch);
-        ethernet_ntp_next = millis() + ETHERNET_NTP_INTERVAL_MS;
+    if (n >= SNTP_PACKET_LEN) {
+      uint8_t buf[SNTP_PACKET_LEN];
+      ethernet_ntp_udp.read(buf, SNTP_PACKET_LEN);
+      ethernet_ntp_udp.flush();
+      // only the server we asked, and only an answer to our request (echoed random transmit
+      // timestamp); anything else is dropped and we keep waiting for the real answer
+      uint32_t epoch = 0;
+      const char* err;
+      bool forged = false;
+      if (!(ethernet_ntp_udp.remoteIP() == ethernet_ntp_ip) || ethernet_ntp_udp.remotePort() != 123) {
+        err = "foreign answer";
+        forged = true;
       } else {
-        ethernet_ntp_last_err = "invalid answer";
+        err = sntpCheckReply(buf, SNTP_PACKET_LEN, ethernet_ntp_xmt, &epoch);
+        forged = err != NULL && strcmp(err, "originate mismatch") == 0;
+      }
+      if (err != NULL && !forged) {
+        // genuine answer from our server, but unusable
+        ethernet_ntp_udp.stop();
+        ethernet_ntp_waiting = false;
+        ethernet_ntp_last_err = err;
         ethernet_ntp_next = millis() + ETHERNET_NTP_RETRY_MS;
+      } else if (forged) {
+        ethernet_ntp_last_err = err;   // keep waiting for the real answer until the timeout
+      } else {
+        ethernet_ntp_udp.stop();
+        ethernet_ntp_waiting = false;
+        const char* rej = ethernet_on_time ? ethernet_on_time(epoch) : NULL;
+        if (rej != NULL) {
+          ethernet_ntp_last_err = rej;
+          ethernet_ntp_next = millis() + ETHERNET_NTP_RETRY_MS;
+        } else {
+          ethernet_ntp_last_ok = epoch;
+          ethernet_ntp_last_ok_ms = millis();
+          ethernet_ntp_last_err = "ok";
+          ethernet_ntp_next = millis() + ETHERNET_NTP_INTERVAL_MS;
+        }
       }
     } else if (n > 0) {
       ethernet_ntp_udp.flush();
@@ -264,6 +286,10 @@ static void ethernet_ntp_loop() {
   uint8_t pkt[48];
   memset(pkt, 0, sizeof(pkt));
   pkt[0] = 0x23;   // LI=0, version 4, mode 3 (client)
+  // random transmit timestamp: the server echoes it as originate timestamp (RFC 4330 sec. 5),
+  // which lets us drop forged answers from senders that cannot see our request
+  for (int i = 0; i < 8; i++) ethernet_ntp_xmt[i] = (uint8_t)(::random(0, 256) ^ (micros() >> (i * 3)));
+  memcpy(&pkt[40], ethernet_ntp_xmt, 8);
   ethernet_ntp_udp.beginPacket(ethernet_ntp_ip, 123);
   ethernet_ntp_udp.write(pkt, sizeof(pkt));
   if (!ethernet_ntp_udp.endPacket()) {

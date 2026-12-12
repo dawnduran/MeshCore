@@ -1,6 +1,7 @@
 #include "MyMesh.h"
 #include <helpers/WebCore.h>
 #include <helpers/UTF8Helpers.h>
+#include <helpers/SntpCheck.h>
 #include <algorithm>
 
 #define REPLY_DELAY_MILLIS          1500
@@ -2018,9 +2019,10 @@ bool MyMesh::saveNetConfig() {
   return _post_store.writeFileAtomic(NET_FILE, buf, sizeof(buf));
 }
 
-void MyMesh::applyNetworkTime(uint32_t epoch) {
-  if (epoch < 1735689600UL) return;   // before 2025-01-01: implausible
+const char* MyMesh::applyNetworkTime(uint32_t epoch) {
   uint32_t now_ts = getRTCClock()->getCurrentTime();
+  const char* err = sntpCheckJump(epoch, now_ts, sntpParseBuildDate(__DATE__), _clock_ntp_seen);
+  if (err != NULL) return err;
   _clock_ntp_seen = true;
   if (epoch > now_ts + 2) {
     getRTCClock()->setCurrentTime(epoch);
@@ -2032,6 +2034,7 @@ void MyMesh::applyNetworkTime(uint32_t epoch) {
   } else {
     _clock_ntp_delta = 0;
   }
+  return NULL;
 }
 
 // eth.ip <ip> <mask> <gateway> [dns] | eth.dhcp | eth.config | ntp.set <host|ip> | ntp.on | ntp.off

@@ -383,7 +383,7 @@ public:
 #endif
 #if ROOM_NET_CONFIG_ACTIVE
   void setNetConfig(EthNetConfig* cfg);     // loads /room/net into cfg (defaults if missing); keeps the pointer
-  void applyNetworkTime(uint32_t epoch);    // NTP result: moves the clock forward only
+  const char* applyNetworkTime(uint32_t epoch);   // NTP result: moves the clock forward only; NULL = accepted, else reason
 #endif
 
   void eraseLogFile() override {
