@@ -70,6 +70,22 @@ pio run -e RAK_4631_room_server_ethernet_custom -t create_uf2
 - Configuration backup and restore without keys and passwords: `config.backup` (USB/Telnet), web: download and
   restore (only whitelisted `set` lines are accepted).
 
+## XIAO nRF52840 + Wio-SX1262 (untested on hardware)
+
+Env `Xiao_nrf52_room_server_custom` (in `variants/xiao_nrf52/platformio.ini`) builds the same features as
+`RAK_4631_room_server_custom` for the Seeed XIAO nRF52840 with the Wio-SX1262 kit. **It compiles, but nobody has
+run it on real hardware yet.** Feedback welcome.
+
+- No Ethernet: no web interface, telnet CLI, static IP or NTP. Manage the room via the app and USB serial CLI.
+- SoftDevice S140 7.3.0 (`nrf52840_s140_v7_extrafs.ld`): use this UF2 on the XIAO, the RAK4631 UF2 does not run there.
+- Post store in the same internal flash region 0xD4000-0xED000; on first boot it probably needs `room.format`.
+- Battery warning reads VBAT via the XIAO divider; on USB power without a battery use `room.batt warn off`.
+- Pins come from the upstream `Xiao_nrf52` variant (Wio-SX1262 kit for XIAO); hand-wired modules may differ.
+
+```
+pio run -e Xiao_nrf52_room_server_custom -t create_uf2
+```
+
 ## Notes
 
 - After flashing, clients have to log in to the room again.
