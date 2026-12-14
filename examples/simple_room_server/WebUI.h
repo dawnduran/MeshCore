@@ -73,8 +73,9 @@ function get(u){return fetch(u,{credentials:'same-origin',headers:{'X-Poll':'1'}
  if(r.status==401){location.href='/';throw new Error('Sitzung abgelaufen')}
  if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}).then(function(t){try{return JSON.parse(t)}catch(e){throw new Error('ungültige Daten ('+t.length+' Zeichen)')}})}
 // run a CLI command; handles "WARN ... Confirm in 60s: <cmd> <code>" with a confirmation dialog
-function cli(cmd,quiet){return fetch('/api/cli',{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf,'Content-Type':'application/x-www-form-urlencoded'},
- body:'cmd='+encodeURIComponent(cmd)}).then(function(r){if(r.status==401){location.href='/';throw new Error('Sitzung abgelaufen')}return r.text()}).then(function(t){
+function post(u,b,n){return fetch(u,{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf,'Content-Type':'application/x-www-form-urlencoded'},body:b})
+ .catch(function(e){if((n||0)>=2)throw e;return new Promise(function(r){setTimeout(r,500)}).then(function(){return post(u,b,(n||0)+1)})})}
+function cli(cmd,quiet){return post('/api/cli','cmd='+encodeURIComponent(cmd)).then(function(r){if(r.status==401){location.href='/';throw new Error('Sitzung abgelaufen')}return r.text()}).then(function(t){
  var last=t.trim().split('\n').pop(),m=last.match(/WARN: (.*)\. Confirm in 60s: (.*)$/);
  if(m){if(confirm('Achtung: '+m[1]+'\n\nWirklich ausführen?'))return cli(m[2],quiet);msg('Abgebrochen, nichts geändert.');return t}
  if(!quiet)msg(last.replace(/^\s*-> /,''),/ERR/.test(last));return t})}
@@ -95,6 +96,12 @@ function renderStatus(j){var t=$('st');t.textContent='';var tb=el('tbody');
  if(j.members!==undefined)row(tb,'Mitglieder',j.members+' bekannt, '+j.clients+' verbunden');
  if(j.repeat!==undefined)row(tb,'Repeater',(j.repeat?'an':'aus')+', weitergeleitet '+j.fwd+', verworfen: Hops '+j.drop_hops+', Region '+j.drop_region+', Schleife '+j.drop_loop+', Nachbarn '+j.neighbours);
  if(j.rpt_name!==undefined)row(tb,'Repeater-Identität',j.rpt_name+', ID '+j.rpt_key.slice(0,2).toUpperCase()+' / '+j.rpt_key.slice(0,4).toUpperCase()+' / '+j.rpt_key.slice(0,6).toUpperCase()+(j.repeat?'':' (Adverts aus, Weiterleitung aus)'));
+ if(j.sync){var y=j.sync;row(tb,'Synchronisierung','Speicher '+y.store_max+', Historie Erstanmeldung '+y.hist_first+', Wiederanmeldung '+y.hist_relogin+', Pfad '+(y.hist_path=='flood'?'Flood erlaubt':'nur direkt'));
+  row(tb,'Historie','gesendet '+y.hist_sent+' (davon Wiederholungen '+y.hist_retries+'), bestätigt '+y.hist_acked+', nicht zugestellt (Limit) '+y.hist_skipped+', abgebrochen '+y.hist_giveup+', Pfadermittlungen '+y.discover+', Budget frei '+(y.hist_budget_ms/1000).toFixed(0)+' s');
+  row(tb,'Live-Posts','gesendet '+y.live_sent+' (davon Wiederholungen '+y.live_retries+'), späte ACKs '+y.late_acks)}
+ if(j.traffic){var T=j.traffic;function tr(t){return 'direkt '+t.direct+', Flood '+t.flood+', fehlgeschlagen '+t.fail+', Sendezeit ca. '+(t.air_ms/1000).toFixed(1)+' s'}
+  var r={direct:T.room.direct+T.hist.direct,flood:T.room.flood+T.hist.flood,fail:T.room.fail+T.hist.fail,air_ms:T.room.air_ms+T.hist.air_ms};
+  row(tb,'Funk Roomserver',tr(r));row(tb,'… davon Historie',tr(T.hist));row(tb,'Funk Repeater-Identität',tr(T.rpt));row(tb,'Funk weitergeleitet',tr(T.fwd))}
  if(j.batt_warn!==undefined)row(tb,'Akkuwarnung',(j.batt_warn?'an':'aus')+', gesendet: '+(['keine','50 %','30 %'][j.batt_warned]||'?'));
  row(tb,'Uhrkorrektur','Admin-Login +'+j.clock_admin_fwd+' s, NTP '+j.clock_ntp_delta+' s');
  if(j.eth){row(tb,'Ethernet',j.eth.mode+' '+j.eth.ip+', Gateway '+j.eth.gw+', MAC '+j.eth.mac);row(tb,'NTP',j.eth.ntp)}
@@ -132,12 +139,17 @@ var SET=[
  ['Roomserver',[['name','Name','text'],['owner.info','Besitzer-Info','text'],['guest.password','Raum-Passwort','secret'],
   ['ro.password','Nur-Lesen-Passwort','secret'],['allow.read.only','Lesen ohne Passwort','sel',['on','off']],
   ['lat','Breitengrad','text'],['lon','Längengrad','text'],['advert.loc','Position im Advert','sel',['none','share','prefs']],
-  ['advert.interval','Advert-Intervall (Minuten, Room und Repeater)','text'],['flood.advert.interval','Flood-Advert-Intervall (Stunden, Room und Repeater)','text']]],
+  ['advert.interval','Advert-Intervall Room (Minuten, 0 = aus)','text'],['flood.advert.interval','Flood-Advert-Intervall Room (Stunden, 0 = aus)','text']]],
+ ['Synchronisierung (netzschonend)',[['room.store.max','Gespeicherte Nachrichten (1–256)','text'],['room.hist.first','Historie bei Erstanmeldung (0–32)','text'],
+  ['room.hist.relogin','Nachlieferung bei Wiederanmeldung (0–32)','text'],['room.hist.path','Pfad für Historie','sel',['direct','flood']]]],
  ['Funk',[['radio','Funkparameter','radio'],['tx','Sendeleistung (dBm)','text'],['af','Airtime-Faktor','text'],['radio.rxgain','Radio RX Gain (Boosted)','sel',['on','off']],['cad','CAD (Kanal frei prüfen)','sel',['on','off']],['int.thresh','Interference Threshold (0 = aus)','text'],['agc.reset.interval','AGC Reset Interval (Sekunden, 0 = aus)','text']]],
- ['Repeater',[['repeat','Weiterleitung','sel',['on','off']],['repeater.name','Repeater-Name','text'],['loop.detect','Loop-Erkennung','sel',['off','minimal','moderate','strict']],
+ ['Repeater',[['repeat','Weiterleitung','sel',['on','off']],['repeater.name','Repeater-Name','text'],
+  ['rpt.advert.interval','Advert-Intervall Repeater (Minuten, 0 = aus, room = wie Room)','text'],['rpt.flood.advert.interval','Flood-Advert-Intervall Repeater (Stunden, 0 = aus, room = wie Room)','text'],['loop.detect','Loop-Erkennung','sel',['off','minimal','moderate','strict']],
   ['flood.max','Max. Hops (Flood)','text'],['flood.max.unscoped','Max. Hops ohne Region','text'],['flood.max.advert','Max. Hops für Adverts','text'],
   ['txdelay','Sendeverzögerung Flood (Faktor)','text'],['direct.txdelay','Sendeverzögerung Direkt (Faktor)','text'],
   ['rxdelay','Empfangsverzögerung (Basis)','text'],['multi.acks','Zusätzliche ACKs','text'],['path.hash.mode','Path-Hash-Modus (0=1 B, 1=2 B, 2=3 B)','text']]]];
+// custom.7b: all current values with one request (/api/settings) instead of one connection per field
+var SV=null;function gv(k){if(SV&&typeof SV[k]=='string')return Promise.resolve(SV[k]);return cli('get '+k,true)}
 function val(t){var l=t.trim().split('\n').pop().replace(/^\s*-> ?/,'');if(/^(ERR|Err|Error|unknown|\?)/i.test(l))return null;return l.replace(/^> ?/,'').replace(/ \(default\)$/,'')}
 var BWS=['7.8','10.4','15.6','20.8','31.25','41.7','62.5','125','250','500'];
 function radioField(tb){var r=el('tr');r.appendChild(el('td','Frequenz / Bandbreite / SF / CR'));var c=el('td');
@@ -153,7 +165,7 @@ function radioField(tb){var r=el('tr');r.appendChild(el('td','Frequenz / Bandbre
   if(!confirm('Funkparameter auf '+v+' setzen? Aktiv erst nach Neustart. Falsche Werte trennen das Gerät vom Mesh, dann nur per USB oder Ethernet korrigierbar.'))return;
   cli('set radio '+v).then(function(){return load()}).then(function(){setTimeout(loadStatus,300)})});
  c.appendChild(sv);r.appendChild(c);tb.appendChild(r);
- function load(){return cli('get radio',true).then(function(t){var x=val(t);if(x===null){fq.placeholder='nicht verfügbar';sv.disabled=true;return}
+ function load(){return gv('radio').then(function(t){var x=val(t);if(x===null){fq.placeholder='nicht verfügbar';sv.disabled=true;return}
   var p=x.split(',');fq.value=parseFloat(p[0]).toFixed(3);var b=parseFloat(p[1]),hit=null;
   BWS.forEach(function(o){if(Math.abs(parseFloat(o)-b)<0.05)hit=o});if(hit===null){hit=String(b);opts(bw,[hit])}bw.value=hit;
   sf.value=String(parseInt(p[2],10));cr.value=String(parseInt(p[3],10));[fq,bw,sf,cr].forEach(function(x){x.disabled=false})})}
@@ -164,7 +176,7 @@ function field(tb,f){if(f[2]=='radio')return radioField(tb);var r=el('tr'),k=f[0
  inp.className='fi';inp.disabled=true;c.appendChild(inp);
  if(f[2]=='secret')c.appendChild(act('zeigen',function(){inp.type=inp.type=='password'?'text':'password'}));
  var sv=act('Speichern',function(){var v=inp.value.trim();cli('set '+k+' '+v).then(function(){return cli('get '+k,true)}).then(function(t){var x=val(t);if(x!==null)inp.value=x;setTimeout(loadStatus,300)})});
- c.appendChild(sv);r.appendChild(c);tb.appendChild(r);return function(){return cli('get '+k,true).then(function(t){var x=val(t);if(x===null){inp.value='';inp.placeholder='nicht verfügbar';sv.disabled=true}else{inp.value=x}inp.disabled=false})}}
+ c.appendChild(sv);r.appendChild(c);tb.appendChild(r);return function(){return gv(k).then(function(t){var x=val(t);if(x===null){inp.value='';inp.placeholder='nicht verfügbar';sv.disabled=true}else{inp.value=x}inp.disabled=false})}}
 function renderSettings(){var b=$('sl');b.textContent='';var loaders=[];
  SET.forEach(function(g){var h=el('tr');var th=el('td',g[0],'gh');th.colSpan=2;h.appendChild(th);b.appendChild(h);g[1].forEach(function(f){loaders.push(field(b,f))})});
  var h=el('tr');var th=el('td','Administration','gh');th.colSpan=2;h.appendChild(th);b.appendChild(h);
@@ -177,8 +189,24 @@ function renderSettings(){var b=$('sl');b.textContent='';var loaders=[];
  if(st&&st.eth){line('NTP',st.eth.ntp,[act('Jetzt abfragen',run('ntp.sync')),act('Server ändern',function(){var v=prompt('NTP-Server (Name oder IP):','pool.ntp.org');if(v)cli('ntp.set '+v.trim())})]);
   line('Netzwerk',st.eth.mode+' '+st.eth.ip,[act('Statische IP',function(){var v=prompt('IP Maske Gateway [DNS], mit Leerzeichen getrennt:',st.eth.ip+' 255.255.255.0 '+st.eth.gw+' '+st.eth.gw);if(v)cli('eth.ip '+v.trim())}),
    act('DHCP',function(){if(confirm('Auf DHCP umstellen? Wird nach Neustart aktiv, die IP kann sich dann ändern.'))cli('eth.dhcp')})])}
+ line('Konfiguration','Sicherung ohne Schlüssel und ohne Passwörter',[act('Backup herunterladen',function(){location.href='/backup'}),act('Wiederherstellen…',function(){$('rf').click()})]);
  line('Gerät','Funk- und Netzwerkänderungen werden teils erst nach einem Neustart aktiv.',[act('Neustart',function(){if(confirm('Gerät jetzt neu starten?'))cli('reboot',true).then(function(){msg('Neustart läuft, Seite in ca. 30 s neu laden.')}).catch(function(){msg('Neustart läuft, Seite in ca. 30 s neu laden.')})})]);
- loaders.reduce(function(p,f){return p.then(f)},Promise.resolve()).catch(function(e){msg('Fehler beim Lesen der Einstellungen: '+e.message,true)})}
+ var bad=0;SV=null;get('/api/settings').then(function(j){SV=j},function(){SV=null}).then(function(){
+  return loaders.reduce(function(p,f){return p.then(function(){return f().catch(function(){bad++})})},Promise.resolve())}).then(function(){SV=null;
+  if(bad)msg(bad+' Einstellungen konnten nicht gelesen werden. Seite neu laden oder Tab erneut öffnen.',true)})}
+// ---- restore (custom.7): whitelisted lines, one request each; confirmation prompts like cli() ----
+function rline(l){return fetch('/api/restore',{method:'POST',credentials:'same-origin',headers:{'X-CSRF':csrf,'Content-Type':'application/x-www-form-urlencoded'},
+ body:'line='+encodeURIComponent(l)}).then(function(r){if(r.status==401){location.href='/';throw new Error('Sitzung abgelaufen')}return r.text()}).then(function(t){
+ var last=t.trim().split('\n').pop(),m=last.match(/WARN: (.*)\. Confirm in 60s: (.*)$/);
+ if(m){if(confirm('Achtung: '+m[1]+'\n\nWirklich ausführen?'))return rline(m[2]);return '  -> übersprungen'}return t})}
+$('rf').onchange=function(){var f=this.files[0];this.value='';if(!f)return;var rd=new FileReader();rd.onload=function(){
+ var L=String(rd.result).split(/\r?\n/).map(function(x){return x.trim()}).filter(function(x){return x&&x[0]!='#'});
+ if(!L.length){msg('Keine Einstellungen in der Datei.',true);return}
+ if(!confirm(L.length+' Einstellungen aus '+f.name+' einspielen?\nSchlüssel und Passwörter sind nicht enthalten. Funkparameter gelten erst nach einem Neustart.'))return;
+ show('Konsole');var o=$('cout'),ok=0,bad=0;o.textContent+='# Wiederherstellen aus '+f.name+'\n';
+ L.reduce(function(p,l){return p.then(function(){return rline(l).then(function(t){o.textContent+='> '+l+'\n'+t+(t.slice(-1)=='\n'?'':'\n');o.scrollTop=o.scrollHeight;
+  if(/ERR|Err|Error|übersprungen/.test(t))bad++;else ok++})})},Promise.resolve()).then(function(){msg('Wiederherstellung: '+ok+' übernommen, '+bad+' Fehler oder übersprungen. Details in der Konsole.',bad>0)})
+ .catch(function(e){msg('Fehler: '+e.message,true)})};rd.readAsText(f)};
 // ---- console ----
 $('cf').onsubmit=function(e){e.preventDefault();var c=$('cin').value.trim();if(!c)return;var o=$('cout');o.textContent+='> '+c+'\n';
  cli(c,true).then(function(t){o.textContent+=t+(t.slice(-1)=='\n'?'':'\n');o.scrollTop=o.scrollHeight}).catch(function(e){o.textContent+='Fehler: '+e.message+'\n'});$('cin').value=''};
@@ -204,6 +232,7 @@ static void web_app_page(EthernetClient& c, WebSession* s) {
           "<section id=t_Einstellungen><h2>Einstellungen</h2><table><tbody id=sl></tbody></table></section>"
           "<section id=t_Konsole><h2>Konsole</h2><pre id=cout></pre><form id=cf class=row><input id=cin placeholder='Befehl, z. B. get radio' autocomplete=off><button>Ausf&uuml;hren</button></form>"
           "<p class=muted>Wie Telnet. prv.key ist gesperrt.</p></section>"
+          "<input type=file id=rf accept='.txt,text/plain' style='display:none'>"
           "<p class=muted>Sitzung endet nach 10 Minuten ohne Aktion. HTTP ohne Verschl&uuml;sselung, nur im Heimnetz verwenden.</p></main>");
   web_print(c, WEB_APP_JS);
   web_print(c, "</body></html>");
@@ -265,7 +294,7 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
     return;
   }
   if (!s) {
-    if (strncmp(r.path, "/api/", 5) == 0 || strcmp(r.path, "/export") == 0) {
+    if (strncmp(r.path, "/api/", 5) == 0 || strcmp(r.path, "/export") == 0 || strcmp(r.path, "/backup") == 0) {
       web_head(c, 401, "Unauthorized", "application/json");
       web_print(c, "{\"error\":\"login required\"}");
     } else {
@@ -313,6 +342,42 @@ static void web_handle(WebRequest& r, EthernetClient& c) {
     web_head(c, 200, "OK", "text/plain; charset=utf-8");
     web_run_cli(c, cmd);
     memset(cmd, 0, sizeof(cmd));   // may contain a password
+    return;
+  }
+  if (is_get && strcmp(r.path, "/api/settings") == 0) {   // custom.7b: all settings of the web form in one response
+    static const char* const KEYS[] = { "name", "owner.info", "guest.password", "ro.password", "allow.read.only", "lat", "lon",
+      "advert.loc", "advert.interval", "flood.advert.interval", "room.store.max", "room.hist.first", "room.hist.relogin",
+      "room.hist.path", "radio", "tx", "af", "radio.rxgain", "cad", "int.thresh", "agc.reset.interval", "repeat",
+      "repeater.name", "rpt.advert.interval", "rpt.flood.advert.interval", "loop.detect", "flood.max", "flood.max.unscoped",
+      "flood.max.advert", "txdelay", "direct.txdelay", "rxdelay", "multi.acks", "path.hash.mode" };
+    web_head(c, 200, "OK", "application/json");
+    web_print(c, "{");
+    char cmd[40], reply[170], esc[340];
+    for (size_t i = 0; i < sizeof(KEYS) / sizeof(KEYS[0]); i++) {
+      snprintf(cmd, sizeof(cmd), "get %s", KEYS[i]);
+      reply[0] = 0;
+      the_mesh.handleCommand(0, cmd, reply);
+      webEscape(esc, sizeof(esc), reply, 'j');
+      web_printf(c, "%s\"%s\":\"%s\"", i ? "," : "", KEYS[i], esc);
+    }
+    web_print(c, "}");
+    return;
+  }
+  if (is_get && strcmp(r.path, "/backup") == 0) {   // custom.7: configuration backup (no keys, no passwords)
+    web_head(c, 200, "OK", "text/plain; charset=utf-8", "Content-Disposition: attachment; filename=\"room-config.txt\"\r\n");
+    the_mesh.writeConfigBackup(c);
+    return;
+  }
+  if (is_post && strcmp(r.path, "/api/restore") == 0) {   // custom.7: one whitelisted backup line
+    if (!webCsrfOk(s, r.csrf)) { web_head(c, 403, "Forbidden", "text/plain; charset=utf-8"); web_print(c, "  -> ERR - invalid CSRF token\r\n"); return; }
+    char line[MAX_POST_TEXT_LEN + 1], reply[160];
+    if (!webFormGet(r.body, "line", line, sizeof(line)) || line[0] == 0) {
+      web_head(c, 400, "Bad Request", "text/plain; charset=utf-8"); web_print(c, "  -> ERR - empty or too long line\r\n"); return;
+    }
+    web_head(c, 200, "OK", "text/plain; charset=utf-8");
+    reply[0] = 0;
+    the_mesh.restoreConfigLine(line, reply);
+    if (reply[0]) web_printf(c, "  -> %s\r\n", reply);
     return;
   }
   if (is_get && strcmp(r.path, "/export") == 0) {

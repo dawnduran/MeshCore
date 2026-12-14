@@ -13,6 +13,31 @@
 
 #define POST_SYNC_DELAY_SECS        6
 
+#if ROOM_SYNC_ACTIVE
+// custom.7: network-friendly history sync. Derivation in Design_Custom7.md (section 4).
+#define HIST_MAX_TRIES              2        // attempts per history post (= 1 retry)
+#define HIST_MAX_FAILS              2        // history posts that failed twice: the rest of the session's history is skipped
+#define HIST_DISCOVER_MAX           2        // path discoveries per session (only "direct" history path)
+#define HIST_PATH_WAIT_MILLIS       15000    // after a login: time for the client's reciprocal path
+#define HIST_DISCOVER_WAIT_MILLIS   20000    // after a path discovery
+#define HIST_FAIL_PAUSE_MILLIS      30000    // after a history post failed twice
+#define HIST_AIRTIME_PER_HOUR_MS    36000UL  // history may use at most 1 % of the time (36 s per hour)
+#define HIST_GAP_MIN_MILLIS         3000     // gap between two history pushes (all clients) ...
+#define HIST_GAP_AIRTIME_FACTOR     3        // ... and at least 3x the airtime of the last one
+#define HIST_TX_PRIORITY            6        // lower than own replies (0..2), adverts (3) and floods up to 5 hops
+#define HIST_BUDGET_MIN_PCT         50       // duty-cycle budget of the dispatcher must be at least half full
+#define SESSION_KEEP_MILLIS         (10UL * 60UL * 1000UL)   // re-login within 10 min keeps the session's history counters
+#define LATE_ACK_MILLIS             60000    // ACKs of timed-out pushes are still recognised for 60 s
+#define SYNC_FILE                   "/room/sync"
+
+#define RS_SESSION    0x01   // sync session started (login, or first activity after a reboot)
+#define RS_PUSH_HIST  0x02   // the pending push is a history post
+#define RS_HIST_DONE  0x04   // remaining history of this session given up
+
+static_assert(sizeof(((ClientInfo*)0)->extra.room) <= sizeof(((ClientInfo*)0)->extra.sensor),
+              "custom.7 room fields must not enlarge ClientInfo");
+#endif
+
 #define FIRMWARE_VER_LEVEL       1
 
 #define REQ_TYPE_GET_STATUS         0x01 // same as _GET_STATS
@@ -65,6 +90,11 @@ void MyMesh::storePost(const mesh::Identity &author, const char *postData) {
   MESH_DEBUG_PRINTLN("room.post: timestamp=%u", posts[idx].post_timestamp);
   next_post_idx = (next_post_idx + 1) % MAX_UNSYNCED_POSTS;
 #if ROOM_PERSIST_ACTIVE
+#if ROOM_SYNC_ACTIVE
+  if (_sync.store_max < MAX_UNSYNCED_POSTS && _next_seq >= _sync.store_max) {
+    posts[(_next_seq - _sync.store_max) % MAX_UNSYNCED_POSTS].post_timestamp = 0;   // falls out of the store
+  }
+#endif
   _next_seq++;
   // Write-through: commit to flash BEFORE the caller schedules the ACK, so a post the
   // sender sees as delivered survives a total power loss. Unacknowledged posts are
@@ -77,8 +107,11 @@ void MyMesh::storePost(const mesh::Identity &author, const char *postData) {
   MESH_DEBUG_PRINTLN("room.post: next_post_idx=%d num_posted=%d push scheduled", next_post_idx, _num_posted);
 }
 
-void MyMesh::pushPostToClient(ClientInfo *client, PostInfo &post) {
+void MyMesh::pushPostToClient(ClientInfo *client, PostInfo &post, bool hist) {
   MESH_DEBUG_PRINTLN("room.post: pushPostToClient text=%s", post.text);
+#if ROOM_SYNC_ACTIVE
+  bool retry = client->extra.room.push_post_timestamp == post.post_timestamp;   // same post again
+#endif
   int len = 0;
   memcpy(&reply_data[len], &post.post_timestamp, 4);
   len += 4; // this is a PAST timestamp... but should be accepted by client
@@ -100,6 +133,33 @@ void MyMesh::pushPostToClient(ClientInfo *client, PostInfo &post) {
   client->extra.room.push_post_timestamp = post.post_timestamp;
 
   auto reply = createDatagram(PAYLOAD_TYPE_TXT_MSG, client->id, client->shared_secret, reply_data, len);
+#if ROOM_SYNC_ACTIVE
+  if (reply) {
+    client->extra.room.sync_flags &= ~RS_PUSH_HIST;
+    if (hist) {
+      client->extra.room.sync_flags |= RS_PUSH_HIST;
+      uint32_t air = _radio->getEstAirtimeFor(reply->getRawLength());
+      airSpend(&_hist_air, air);
+      uint32_t gap = air * HIST_GAP_AIRTIME_FACTOR;
+      _hist_next_ok = futureMillis(gap > HIST_GAP_MIN_MILLIS ? gap : HIST_GAP_MIN_MILLIS);
+      _sstats.hist_sent++;
+      if (client->extra.room.hist_tries > 0) _sstats.hist_retries++;
+      client->extra.room.hist_tries++;
+    } else {
+      _sstats.live_sent++;
+      if (retry) _sstats.live_retries++;
+    }
+    if (hist && client->out_path_len != OUT_PATH_UNKNOWN) {
+      sendDirectLowPri(reply, client->out_path, client->out_path_len);   // history: low priority, direct
+      uint8_t path_hash_count = client->out_path_len & 63;
+      client->extra.room.ack_timeout = futureMillis(PUSH_TIMEOUT_BASE + PUSH_ACK_TIMEOUT_FACTOR * (path_hash_count + 1));
+      tagTx(reply, TR_HIST);
+      _num_post_pushes++;
+      return;
+    }
+    if (hist) tagTx(reply, TR_HIST);   // flood history (only with room.hist.path flood)
+  }
+#endif
   if (reply) {
     if (client->out_path_len == OUT_PATH_UNKNOWN) {
       unsigned long delay_millis = 0;
@@ -136,6 +196,14 @@ bool MyMesh::processAck(const uint8_t *data) {
       client->extra.room.pending_ack = 0; // clear this, so next push can happen
       client->extra.room.push_failures = 0;
       client->extra.room.sync_since = client->extra.room.push_post_timestamp; // advance Client's SINCE timestamp, to sync next post
+#if ROOM_SYNC_ACTIVE
+      if (client->extra.room.sync_flags & RS_PUSH_HIST) {
+        _sstats.hist_acked++;
+        client->extra.room.sync_flags &= ~RS_PUSH_HIST;
+        if (_hist_busy == i) _hist_busy = -1;
+      }
+      client->extra.room.hist_tries = 0;
+#endif
       return true;
     }
   }
@@ -261,6 +329,9 @@ void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
   }
 }
 void MyMesh::logTx(mesh::Packet *pkt, int len) {
+#if ROOM_SYNC_ACTIVE
+  countTx(pkt, len, true);
+#endif
   if (_logging) {
     File f = openAppend(PACKET_LOG_FILE);
     if (f) {
@@ -279,6 +350,9 @@ void MyMesh::logTx(mesh::Packet *pkt, int len) {
   }
 }
 void MyMesh::logTxFail(mesh::Packet *pkt, int len) {
+#if ROOM_SYNC_ACTIVE
+  countTx(pkt, len, false);
+#endif
   if (_logging) {
     File f = openAppend(PACKET_LOG_FILE);
     if (f) {
@@ -604,6 +678,9 @@ void MyMesh::sendRepeaterAdvert(bool flood, uint32_t delay_millis) {
   } else {
     sendZeroHop(pkt, delay_millis);
   }
+#if ROOM_SYNC_ACTIVE
+  tagTx(pkt, TR_RPT);
+#endif
 }
 
 #define CTL_TYPE_NODE_DISCOVER_REQ   0x80
@@ -614,7 +691,7 @@ void MyMesh::onControlDataRecv(mesh::Packet* packet) {
   uint8_t type = packet->payload[0] & 0xF0;
   if (type == CTL_TYPE_NODE_DISCOVER_REQ && packet->payload_len >= 6
       && _rpt_ok && !_prefs.disable_fwd
-      && !(_prefs.advert_interval == 0 && _prefs.flood_advert_interval == 0)   // hidden node
+      && !rptHidden()   // hidden node (custom.7: the repeater's own advert intervals)
       && _discover_limiter.allow(getRTCClock()->getCurrentTime())) {
     int i = 1;
     uint8_t filter = packet->payload[i++];
@@ -631,7 +708,12 @@ void MyMesh::onControlDataRecv(mesh::Packet* packet) {
       memcpy(&data[2], &tag, 4);
       memcpy(&data[6], _rpt_id.pub_key, PUB_KEY_SIZE);
       auto resp = createControlData(data, prefix_only ? 6 + 8 : 6 + PUB_KEY_SIZE);
-      if (resp) sendZeroHop(resp, getRetransmitDelay(resp) * 4);
+      if (resp) {
+        sendZeroHop(resp, getRetransmitDelay(resp) * 4);
+#if ROOM_SYNC_ACTIVE
+        tagTx(resp, TR_RPT);
+#endif
+      }
     }
   } else if (type == CTL_TYPE_NODE_DISCOVER_RESP && packet->payload_len >= 6 + PUB_KEY_SIZE) {
     if ((packet->payload[0] & 0x0F) != ADV_TYPE_REPEATER) return;
@@ -658,7 +740,12 @@ void MyMesh::sendNodeDiscoverReq() {
   uint32_t since = 0;
   memcpy(&data[6], &since, 4);
   auto pkt = createControlData(data, sizeof(data));
-  if (pkt) sendZeroHop(pkt);
+  if (pkt) {
+    sendZeroHop(pkt);
+#if ROOM_SYNC_ACTIVE
+    tagTx(pkt, TR_RPT);
+#endif
+  }
 }
 #endif
 #if ROOM_RPT_ID_ACTIVE
@@ -947,18 +1034,32 @@ mesh::DispatcherAction MyMesh::onRecvPacket(mesh::Packet* pkt) {
   } else {
     recv_pkt_region = NULL;
   }
+#if ROOM_SYNC_ACTIVE
+  int q0 = _mgr->getOutboundTotal();
+#endif
+  mesh::DispatcherAction a;
 #if ROOM_RPT_ID_ACTIVE
   if (isForRepeater(pkt)) {   // addressed to the repeater identity: process as the repeater
     _room_saved = self_id;
     self_id = _rpt_id;
     _as_rpt = true;
-    mesh::DispatcherAction a = Mesh::onRecvPacket(pkt);
+    a = Mesh::onRecvPacket(pkt);
     _as_rpt = false;
     self_id = _room_saved;
-    return a;
+    int q1 = _mgr->getOutboundTotal();
+    for (int i = q0; i < q1; i++) tagTx(_mgr->getOutboundByIdx(i), TR_RPT);   // replies of the repeater identity
+  } else
+#endif
+  a = Mesh::onRecvPacket(pkt);
+#if ROOM_SYNC_ACTIVE
+  // custom.7: traffic statistics per identity
+  if (a != ACTION_RELEASE && a != ACTION_MANUAL_HOLD) tagTx(pkt, TR_FWD);   // forwarded as a repeater
+  if (pkt->isRouteDirect() && (pkt->getPayloadType() == PAYLOAD_TYPE_ACK || pkt->getPayloadType() == PAYLOAD_TYPE_MULTIPART)) {
+    int q1 = _mgr->getOutboundTotal();   // direct ACKs are forwarded as new packets
+    for (int i = q0; i < q1; i++) tagTx(_mgr->getOutboundByIdx(i), TR_FWD);
   }
 #endif
-  return Mesh::onRecvPacket(pkt);
+  return a;
 }
 
 void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const mesh::Identity &sender,
@@ -1031,7 +1132,9 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
 
       MESH_DEBUG_PRINTLN("Login success!");
       client->last_timestamp = sender_timestamp;
+#if !ROOM_SYNC_ACTIVE
       client->extra.room.sync_since = sender_sync_since;
+#endif
       client->extra.room.pending_ack = 0;
       client->extra.room.push_failures = 0;
 
@@ -1063,6 +1166,11 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
     if (packet->isRouteFlood()) {
       client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
     }
+#if ROOM_SYNC_ACTIVE
+    // custom.7: the login starts a sync session with limited history (SyncPolicy.h)
+    if (packet->isRouteFlood()) noteInboundPath(client, packet);
+    beginSyncSession(client, sender_sync_since, true);
+#endif
 
     uint32_t now = getRTCClock()->getCurrentTimeUnique();
     memcpy(reply_data, &now, 4); // response packets always prefixed with timestamp
@@ -1140,6 +1248,9 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     return;
   }
   auto client = acl.getClientByIdx(i);
+#if ROOM_SYNC_ACTIVE
+  if (packet->isRouteFlood()) noteInboundPath(client, packet);
+#endif
   if (type == PAYLOAD_TYPE_TXT_MSG && len > 5) { // a CLI command or new Post
     uint32_t sender_timestamp;
     memcpy(&sender_timestamp, data, 4); // timestamp (by sender's RTC clock - which could be wrong)
@@ -1285,7 +1396,12 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
         } else {
           memcpy(&data[5], &forceSince, 4); // make sure there are zeroes in payload (for ack_hash calc below)
         }
+#if ROOM_SYNC_ACTIVE
+        // custom.7: forward only, a lower value would restart a history transfer outside the limits
+        if (forceSince > client->extra.room.sync_since && client->extra.room.pending_ack == 0) {
+#else
         if (forceSince > 0) {
+#endif
           client->extra.room.sync_since = forceSince; // force-update the 'sync since'
         }
 
@@ -1354,7 +1470,13 @@ bool MyMesh::onPeerPathRecv(mesh::Packet *packet, int sender_idx, const uint8_t 
 
   if (extra_type == PAYLOAD_TYPE_ACK && extra_len >= 4) {
     // also got an encoded ACK!
+#if ROOM_SYNC_ACTIVE
+    uint32_t ack;
+    memcpy(&ack, extra, 4);
+    if (!processAck(extra)) matchLateAck(ack);   // custom.7: also a late ACK moves the sync on
+#else
     processAck(extra);
+#endif
   }
 
   // NOTE: no reciprocal path send!!
@@ -1365,6 +1487,11 @@ void MyMesh::onAckRecv(mesh::Packet *packet, uint32_t ack_crc) {
   if (processAck((uint8_t *)&ack_crc)) {
     packet->markDoNotRetransmit(); // ACK was for this node, so don't retransmit
   }
+#if ROOM_SYNC_ACTIVE
+  else if (matchLateAck(ack_crc)) {
+    packet->markDoNotRetransmit(); // custom.7: late ACK for one of our pushes, the repeater must not forward it
+  }
+#endif
 #if ROOM_MEMBERS_ACTIVE
   else {
     for (int i = 0; i < 4; i++) {
@@ -1467,6 +1594,24 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   memset(posts, 0, sizeof(posts));
   _num_posted = _num_post_pushes = 0;
   _cli_out = NULL;
+#if ROOM_SYNC_ACTIVE
+  syncDefaults(&_sync);
+  airInit(&_hist_air, HIST_AIRTIME_PER_HOUR_MS, 0);
+  _hist_busy = -1;
+  _hist_next_ok = 0;
+  memset(_late_acks, 0, sizeof(_late_acks));
+  _late_idx = 0;
+  memset(_in_paths, 0, sizeof(_in_paths));
+  _in_path_idx = 0;
+  memset(_traffic, 0, sizeof(_traffic));
+  memset(&_sstats, 0, sizeof(_sstats));
+  memset(_tx_tags, 0, sizeof(_tx_tags));
+  _tx_tag_rr = 0;
+#endif
+#if ROOM_RPT_ID_ACTIVE
+  _rpt_adv_local = _rpt_adv_flood = -1;
+  _next_rpt_local = _next_rpt_flood = 0;
+#endif
 #if ROOM_MEMBERS_ACTIVE
   s_self = this;
   _next_member_save = 0;
@@ -1502,6 +1647,14 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
 #if ROOM_PERSIST_ACTIVE
   _post_store.begin();
+#if ROOM_SYNC_ACTIVE
+  loadSyncSettings();   // before restorePosts(): store size
+  airInit(&_hist_air, HIST_AIRTIME_PER_HOUR_MS, _ms->getMillis());
+  _hist_next_ok = futureMillis(0);
+#endif
+#if ROOM_RPT_ID_ACTIVE
+  if (_post_store.getState() == PostStore::ST_OK) loadRptAdvert();
+#endif
   restorePosts();
 #if ROOM_BATT_WARN_ACTIVE
   if (_post_store.getState() == PostStore::ST_OK) loadBattState();
@@ -1581,6 +1734,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
   updateAdvertTimer();
   updateFloodAdvertTimer();
+#if ROOM_RPT_ID_ACTIVE
+  updateRptAdvertTimers();
+#endif
 
   board.setAdcMultiplier(_prefs.adc_multiplier);
 
@@ -1841,6 +1997,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 #if ROOM_MEMBERS_ACTIVE
   } else if (handleMemberCommand(command, reply)) {
     // custom.2 commands (member.* / export / room.clock.reset)
+#endif
+#if ROOM_SYNC_ACTIVE
+  } else if (handleSyncCommand(command, reply)) {
+    // custom.7: room.store.max / room.hist.* / room.sync / room.traffic / config.backup / rpt.*advert.interval
 #endif
 #if ROOM_PERSIST_ACTIVE
   } else if (handleStoreCommand(command, reply)) {
@@ -2120,8 +2280,36 @@ void MyMesh::writeStatusJson(Print& out) {
   int used = 0;
   for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) if (posts[k].post_timestamp) used++;
   snprintf(b, sizeof(b), "\"clients\":%d,\"posts\":%d,\"posts_max\":%d,\"posted\":%u,\"pushes\":%u,",
+#if ROOM_SYNC_ACTIVE
+    clients, used, _sync.store_max, _num_posted, _num_post_pushes);
+#else
     clients, used, MAX_UNSYNCED_POSTS, _num_posted, _num_post_pushes);
+#endif
   out.print(b);
+#if ROOM_SYNC_ACTIVE
+  // custom.7: sync settings and statistics, traffic per identity (air = estimated airtime in ms)
+  airRefill(&_hist_air, _ms->getMillis());
+  snprintf(b, sizeof(b), "\"sync\":{\"store_max\":%u,\"hist_first\":%u,\"hist_relogin\":%u,\"hist_path\":\"%s\",\"hist_sent\":%lu,"
+    "\"hist_acked\":%lu,\"hist_retries\":%lu,\"hist_skipped\":%lu,\"hist_giveup\":%lu,\"discover\":%lu,\"live_sent\":%lu,"
+    "\"live_retries\":%lu,\"late_acks\":%lu,\"budget_waits\":%lu,\"hist_budget_ms\":%lu},",
+    _sync.store_max, _sync.hist_first, _sync.hist_relogin, _sync.hist_path == HIST_PATH_FLOOD ? "flood" : "direct",
+    (unsigned long)_sstats.hist_sent, (unsigned long)_sstats.hist_acked, (unsigned long)_sstats.hist_retries,
+    (unsigned long)_sstats.hist_skipped, (unsigned long)_sstats.hist_giveup, (unsigned long)_sstats.discover,
+    (unsigned long)_sstats.live_sent, (unsigned long)_sstats.live_retries, (unsigned long)_sstats.late_acks,
+    (unsigned long)_sstats.budget_waits, (unsigned long)_hist_air.tokens_ms);
+  out.print(b);
+  {
+    static const char* const TR_NAMES[TR_NUM] = { "room", "hist", "rpt", "fwd" };
+    out.print("\"traffic\":{");
+    for (int i = 0; i < TR_NUM; i++) {
+      const TrafficStats& t = _traffic[i];
+      snprintf(b, sizeof(b), "%s\"%s\":{\"direct\":%lu,\"flood\":%lu,\"fail\":%lu,\"air_ms\":%lu}", i ? "," : "", TR_NAMES[i],
+        (unsigned long)t.direct, (unsigned long)t.flood, (unsigned long)t.fail, (unsigned long)t.air_ms);
+      out.print(b);
+    }
+    out.print("},");
+  }
+#endif
 #if ROOM_PERSIST_ACTIVE
   uint32_t fs_used = 0, fs_total = 0;
   _post_store.getUsage(&fs_used, &fs_total);
@@ -2155,14 +2343,81 @@ void MyMesh::writeStatusJson(Print& out) {
     out.print(b);
   }
 #endif
+#if ROOM_PERSIST_ACTIVE
   snprintf(b, sizeof(b), "\"clock_admin_fwd\":%lu,\"clock_ntp_delta\":%ld}", (unsigned long)_clock_fwd_secs,
     _clock_ntp_seen ? (long)_clock_ntp_delta : 0L);
+#else
+  strcpy(b, "\"clock_admin_fwd\":0,\"clock_ntp_delta\":0}");   // custom.7: fixes the build without ROOM_PERSIST_POSTS
+#endif
   out.print(b);
 }
 
 void MyMesh::loop() {
   mesh::Mesh::loop();
 
+#if ROOM_SYNC_ACTIVE
+  // custom.7: like upstream (round robin, one post per client, wait for the ACK), plus: posts that were
+  // stored before the client's session started are 'history' and only go out through historyReady()
+  if (millisHasNowPassed(next_push) && acl.getNumClients() > 0) {
+    // check for ACK timeouts
+    for (int i = 0; i < acl.getNumClients(); i++) {
+      auto c = acl.getClientByIdx(i);
+      if (c->extra.room.pending_ack && millisHasNowPassed(c->extra.room.ack_timeout)) {
+        rememberLateAck(c);   // a late ACK is still recognised (not forwarded, post counted as delivered)
+        c->extra.room.pending_ack = 0;
+        if (c->extra.room.sync_flags & RS_PUSH_HIST) {
+          c->extra.room.sync_flags &= ~RS_PUSH_HIST;
+          if (_hist_busy == i) _hist_busy = -1;
+          if (c->extra.room.hist_tries >= HIST_MAX_TRIES) {   // this history post failed twice: pause
+            c->extra.room.hist_tries = 0;
+            c->extra.room.hist_fails++;
+            c->extra.room.hist_pause = futureMillis(HIST_FAIL_PAUSE_MILLIS);
+            if (c->extra.room.hist_fails >= HIST_MAX_FAILS) giveUpHistory(c);
+          }
+        } else {
+          c->extra.room.push_failures++;
+        }
+        MESH_DEBUG_PRINTLN("pending ACK timed out: push_failures: %d", (uint32_t)c->extra.room.push_failures);
+      }
+    }
+    if (next_client_idx >= acl.getNumClients()) next_client_idx = 0;
+    // check next Round-Robin client, and sync next new post
+    int ci = next_client_idx;
+    auto client = acl.getClientByIdx(ci);
+    bool did_push = false;
+    if (client->extra.room.pending_ack == 0 && client->last_activity != 0 &&
+        client->extra.room.push_failures < 3) { // not already waiting for ACK, AND not evicted, AND retries not max
+      if (!(client->extra.room.sync_flags & RS_SESSION)) {
+        beginSyncSession(client, 0, false);   // first activity after a reboot: same limits as a re-login
+      }
+      uint32_t now = getRTCClock()->getCurrentTime();
+      for (int k = 0, idx = next_post_idx; k < MAX_UNSYNCED_POSTS; k++) {
+        auto p = &posts[idx];
+        if (now >= p->post_timestamp + POST_SYNC_DELAY_SECS &&
+            p->post_timestamp > client->extra.room.sync_since // is new post for this Client?
+            && !p->author.matches(client->id)) {   // don't push posts to the author
+          if (p->post_timestamp > client->extra.room.hist_until) {   // live post: as before
+            pushPostToClient(client, *p);
+            did_push = true;
+          } else if (historyReady(client, ci)) {                     // history: only within the limits
+            _hist_busy = ci;
+            pushPostToClient(client, *p, true);
+            did_push = true;
+          }
+          break;   // posts go out in order: nothing newer before this one
+        }
+        idx = (idx + 1) % MAX_UNSYNCED_POSTS; // wrap to start of cyclic queue
+      }
+    }
+    next_client_idx = (next_client_idx + 1) % acl.getNumClients(); // round robin polling for each client
+
+    if (did_push) {
+      next_push = futureMillis(SYNC_PUSH_INTERVAL);
+    } else {
+      next_push = futureMillis(SYNC_PUSH_INTERVAL / 8);
+    }
+  }
+#else
   if (millisHasNowPassed(next_push) && acl.getNumClients() > 0) {
     // check for ACK timeouts
     for (int i = 0; i < acl.getNumClients(); i++) {
@@ -2205,13 +2460,14 @@ void MyMesh::loop() {
       next_push = futureMillis(SYNC_PUSH_INTERVAL / 8);
     }
   }
+#endif
 
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet *pkt = createSelfAdvert();
     uint32_t delay_millis = 0;
     if (pkt) sendFloodScoped(default_scope, pkt, delay_millis, _prefs.path_hash_mode + 1);
 #if ROOM_RPT_ID_ACTIVE
-    sendRepeaterAdvert(true, RPT_ADVERT_GAP_MILLIS);
+    if (_rpt_adv_flood < 0) sendRepeaterAdvert(true, RPT_ADVERT_GAP_MILLIS);   // follows the room
 #endif
 
     updateFloodAdvertTimer(); // schedule next flood advert
@@ -2220,11 +2476,21 @@ void MyMesh::loop() {
     mesh::Packet *pkt = createSelfAdvert();
     if (pkt) sendZeroHop(pkt);
 #if ROOM_RPT_ID_ACTIVE
-    sendRepeaterAdvert(false, RPT_ADVERT_GAP_MILLIS);
+    if (_rpt_adv_local < 0) sendRepeaterAdvert(false, RPT_ADVERT_GAP_MILLIS);   // follows the room
 #endif
 
     updateAdvertTimer(); // schedule next local advert
   }
+#if ROOM_RPT_ID_ACTIVE
+  // custom.7: own advert intervals of the repeater identity
+  if (_next_rpt_flood && millisHasNowPassed(_next_rpt_flood)) {
+    sendRepeaterAdvert(true, 0);
+    updateRptAdvertTimers();   // also the local one, so they don't overlap
+  } else if (_next_rpt_local && millisHasNowPassed(_next_rpt_local)) {
+    sendRepeaterAdvert(false, 0);
+    _next_rpt_local = futureMillis((uint32_t)_rpt_adv_local * 60UL * 1000UL);
+  }
+#endif
 
   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
     set_radio_at = 0;                                     // clear timer
@@ -2278,6 +2544,9 @@ void MyMesh::loop() {
 
 void MyMesh::onRecoverPost(void* ctx, uint32_t seq, uint32_t timestamp, const uint8_t* author, const char* text) {
   MyMesh* self = (MyMesh*)ctx;
+#if ROOM_SYNC_ACTIVE
+  if (seq < self->_sync.floor_seq) return;   // deleted by reducing room.store.max
+#endif
   PostInfo& p = self->posts[seq % MAX_UNSYNCED_POSTS];
   p.author = mesh::Identity(author);
   StrHelper::strncpy(p.text, text, MAX_POST_TEXT_LEN);   // same limit as storePost()
@@ -2286,9 +2555,17 @@ void MyMesh::onRecoverPost(void* ctx, uint32_t seq, uint32_t timestamp, const ui
 
 void MyMesh::restorePosts() {
   uint32_t next_seq = 0, max_ts = 0;
+#if ROOM_SYNC_ACTIVE
+  int n = _post_store.recover(onRecoverPost, this, _sync.store_max, &next_seq, &max_ts);
+#else
   int n = _post_store.recover(onRecoverPost, this, MAX_UNSYNCED_POSTS, &next_seq, &max_ts);
+#endif
   _next_seq = _persisted_seq = next_seq;
   next_post_idx = next_seq % MAX_UNSYNCED_POSTS;
+#if ROOM_SYNC_ACTIVE
+  trimToStoreMax();   // posts below floor_seq (store size was reduced) stay deleted
+  n = storedPostCount();
+#endif
 
   // Without a battery-backed RTC the clock restarts at a fixed 2024 date after power loss.
   // Posts must keep strictly increasing timestamps, otherwise clients (whose sync_since is in
@@ -2341,7 +2618,11 @@ bool MyMesh::handleStoreCommand(char* command, char* reply) {
     _post_store.getUsage(&fs_used, &fs_total);
     const PostStore::Stats& st = _post_store.getStats();
     snprintf(reply, 150, "store=%s posts=%d/%d seq=%u pend=%u rec=%u crc=%u stale=%u wr=%u werr=%u wms=%u/%u fs=%u/%uB",
+#if ROOM_SYNC_ACTIVE
+             _post_store.getStateName(), used, _sync.store_max, _next_seq, _next_seq - _persisted_seq,
+#else
              _post_store.getStateName(), used, MAX_UNSYNCED_POSTS, _next_seq, _next_seq - _persisted_seq,
+#endif
              st.recovered, st.crc_errors, st.stale, st.writes, st.write_errors, st.last_write_ms, st.max_write_ms,
              fs_used, fs_total);
     return true;
@@ -3048,5 +3329,444 @@ bool MyMesh::sendNotice(ClientInfo* client, const char* text) {
     sendDirect(pkt, client->out_path, client->out_path_len);
   }
   return true;
+}
+#endif
+
+#if ROOM_SYNC_ACTIVE
+/* ---------------- custom.7: network-friendly sync ---------------- */
+
+#define CONFIRM_STORE_MAX   5
+static uint32_t s_sync_ts[MAX_UNSYNCED_POSTS];   // scratch for beginSyncSession() (main loop only)
+
+void MyMesh::loadSyncSettings() {
+  uint8_t buf[SYNC_FILE_LEN + 4];
+  int n = _post_store.getState() == PostStore::ST_OK ? _post_store.readFile(SYNC_FILE, buf, sizeof(buf)) : -1;
+  if (!syncDecode(buf, n, &_sync) && n >= 0) Serial.println("room.sync: settings damaged, defaults used");
+}
+
+bool MyMesh::saveSyncSettings() {
+  if (_post_store.getState() != PostStore::ST_OK) return false;
+  uint8_t buf[SYNC_FILE_LEN];
+  syncEncode(&_sync, buf);
+  return _post_store.writeFileAtomic(SYNC_FILE, buf, SYNC_FILE_LEN);
+}
+
+uint16_t MyMesh::storedPostCount() {
+  uint16_t n = 0;
+  for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) if (posts[k].post_timestamp) n++;
+  return n;
+}
+
+// keeps only the newest store_max posts (and none below floor_seq) in RAM; the flash ring follows on recovery
+void MyMesh::trimToStoreMax() {
+  uint32_t lo = _next_seq > MAX_UNSYNCED_POSTS ? _next_seq - MAX_UNSYNCED_POSTS : 0;
+  uint32_t keep_from = _next_seq > _sync.store_max ? _next_seq - _sync.store_max : 0;
+  if (_sync.floor_seq > keep_from) keep_from = _sync.floor_seq;
+  for (uint32_t s = lo; s < keep_from && s < _next_seq; s++) posts[s % MAX_UNSYNCED_POSTS].post_timestamp = 0;
+}
+
+void MyMesh::tagTx(mesh::Packet* pkt, uint8_t cls) {
+  if (pkt == NULL) return;
+  unsigned long now = _ms->getMillis();
+  int slot = -1;
+  for (int i = 0; i < TX_TAGS; i++) {
+    if (_tx_tags[i].pkt == pkt) { slot = i; break; }
+    if (slot < 0 && (_tx_tags[i].pkt == NULL || now - _tx_tags[i].when > 60000UL)) slot = i;
+  }
+  if (slot < 0) { slot = _tx_tag_rr; _tx_tag_rr = (_tx_tag_rr + 1) % TX_TAGS; }
+  _tx_tags[slot].pkt = pkt;
+  _tx_tags[slot].cls = cls;
+  _tx_tags[slot].when = now;
+}
+
+void MyMesh::countTx(mesh::Packet* pkt, int len, bool ok) {
+  uint8_t cls = TR_ROOM;
+  bool tagged = false;
+  unsigned long now = _ms->getMillis();
+  for (int i = 0; i < TX_TAGS; i++) {
+    if (_tx_tags[i].pkt == pkt) {
+      if (now - _tx_tags[i].when <= 60000UL) { cls = _tx_tags[i].cls; tagged = true; }
+      _tx_tags[i].pkt = NULL;
+      break;
+    }
+  }
+  // own floods leave with an empty path, so an untagged flood with hops in its path was forwarded
+  if (!tagged && pkt->isRouteFlood() && pkt->getPathHashCount() > 0) cls = TR_FWD;
+  TrafficStats& t = _traffic[cls];
+  if (!ok) { t.fail++; return; }
+  if (pkt->isRouteDirect()) t.direct++; else t.flood++;
+  t.air_ms += _radio->getEstAirtimeFor(len);
+}
+
+void MyMesh::sendDirectLowPri(mesh::Packet* pkt, const uint8_t* path, uint8_t path_len) {
+  // same as Mesh::sendDirect(), but with a low queue priority (own replies and forwarded traffic go first)
+  pkt->header &= ~PH_ROUTE_MASK;
+  pkt->header |= ROUTE_TYPE_DIRECT;
+  pkt->path_len = mesh::Packet::copyPath(pkt->path, path, path_len);
+  getTables()->markSeen(pkt);
+  sendPacket(pkt, HIST_TX_PRIORITY, 0);
+}
+
+// Starts a sync session: login (login = true) or the first activity of a known client after a reboot.
+void MyMesh::beginSyncSession(ClientInfo* c, uint32_t client_since, bool login) {
+  // posts of others, ascending (the ring is ordered by sequence number = by timestamp)
+  int n = 0;
+  uint32_t newest = 0;
+  for (int k = 0, idx = next_post_idx; k < MAX_UNSYNCED_POSTS; k++, idx = (idx + 1) % MAX_UNSYNCED_POSTS) {
+    PostInfo& p = posts[idx];
+    if (p.post_timestamp == 0) continue;
+    if (p.post_timestamp > newest) newest = p.post_timestamp;
+    if (!p.author.matches(c->id)) s_sync_ts[n++] = p.post_timestamp;
+  }
+  bool first;
+  uint16_t skipped;
+  uint32_t cur = syncStartCursor(s_sync_ts, n, client_since, c->extra.room.sync_since,
+                                 _sync.hist_first, _sync.hist_relogin, &first, &skipped);
+  if (cur != c->extra.room.sync_since) dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+  c->extra.room.sync_since = cur;
+  _sstats.hist_skipped += skipped;
+
+  if (c->extra.room.sync_flags & RS_PUSH_HIST) {   // a history push of the old session is void
+    for (int i = 0; i < acl.getNumClients(); i++) if (acl.getClientByIdx(i) == c && _hist_busy == i) _hist_busy = -1;
+  }
+  bool keep = (c->extra.room.sync_flags & RS_SESSION) && login
+              && (_ms->getMillis() - c->extra.room.hist_session) < SESSION_KEEP_MILLIS;
+  if (!keep) {   // repeated logins within 10 minutes do not get new retries or path discoveries
+    c->extra.room.hist_fails = 0;
+    c->extra.room.hist_discover = 0;
+    c->extra.room.hist_session = _ms->getMillis();
+    c->extra.room.hist_pause = futureMillis(0);
+  }
+  if (_sync.hist_path == HIST_PATH_DIRECT && c->out_path_len == OUT_PATH_UNKNOWN) {
+    // the login answer carries a return path; the client answers with its path to us (reciprocal path)
+    c->extra.room.hist_pause = futureMillis(HIST_PATH_WAIT_MILLIS);
+  }
+  c->extra.room.hist_until = newest;
+  c->extra.room.hist_tries = 0;
+  c->extra.room.pending_ack = 0;
+  c->extra.room.sync_flags = RS_SESSION;
+}
+
+// remaining history of this session is not sent (counted as skipped, never as delivered)
+void MyMesh::giveUpHistory(ClientInfo* c) {
+  if (c->extra.room.hist_until > c->extra.room.sync_since) {
+    for (int k = 0; k < MAX_UNSYNCED_POSTS; k++) {
+      PostInfo& p = posts[k];
+      if (p.post_timestamp > c->extra.room.sync_since && p.post_timestamp <= c->extra.room.hist_until
+          && !p.author.matches(c->id)) _sstats.hist_skipped++;
+    }
+    c->extra.room.sync_since = c->extra.room.hist_until;
+  }
+  c->extra.room.sync_flags |= RS_HIST_DONE;
+  c->extra.room.sync_flags &= ~RS_PUSH_HIST;
+  c->extra.room.hist_tries = 0;
+  _sstats.hist_giveup++;
+}
+
+bool MyMesh::historyReady(ClientInfo* c, int idx) {
+  if (_hist_busy >= 0 && _hist_busy != idx) {   // one history transfer at a time (all clients)
+    ClientInfo* b = _hist_busy < acl.getNumClients() ? acl.getClientByIdx(_hist_busy) : NULL;
+    if (b && b->extra.room.pending_ack && (b->extra.room.sync_flags & RS_PUSH_HIST)) return false;
+    _hist_busy = -1;   // stale (entry evicted or moved)
+  }
+  if (!millisHasNowPassed(c->extra.room.hist_pause)) return false;
+  if (!millisHasNowPassed(_hist_next_ok)) return false;
+  if (c->out_path_len == OUT_PATH_UNKNOWN && _sync.hist_path == HIST_PATH_DIRECT) {
+    // no flooding of history: limited path discovery, then give up the rest of the history
+    if (c->extra.room.hist_discover < HIST_DISCOVER_MAX && sendPathDiscovery(c)) {
+      c->extra.room.hist_discover++;
+      c->extra.room.hist_pause = futureMillis(HIST_DISCOVER_WAIT_MILLIS);
+      return false;
+    }
+    giveUpHistory(c);
+    return false;
+  }
+  if (_mgr->getOutboundTotal() > 0) return false;   // current traffic (own and forwarded) first
+  float af = _prefs.airtime_factor < 0 ? 0 : _prefs.airtime_factor;
+  unsigned long max_budget = (unsigned long)(3600000.0f / (1.0f + af));
+  uint32_t est = _radio->getEstAirtimeFor(MAX_TRANS_UNIT / 2);   // typical post incl. header
+  if (getRemainingTxBudget() < max_budget / 100 * HIST_BUDGET_MIN_PCT
+      || !airCanSpend(&_hist_air, est, _ms->getMillis())) {
+    _sstats.budget_waits++;
+    c->extra.room.hist_pause = futureMillis(5000);
+    return false;
+  }
+  return true;
+}
+
+void MyMesh::noteInboundPath(ClientInfo* c, const mesh::Packet* pkt) {
+  int slot = -1;
+  for (int i = 0; i < 4; i++) if (memcmp(_in_paths[i].key, c->id.pub_key, 4) == 0) { slot = i; break; }
+  if (slot < 0) { slot = _in_path_idx; _in_path_idx = (_in_path_idx + 1) % 4; }
+  InPath& p = _in_paths[slot];
+  memcpy(p.key, c->id.pub_key, 4);
+  p.len = pkt->path_len;
+  memcpy(p.path, pkt->path, pkt->getPathByteLen());
+  p.when = _ms->getMillis();
+}
+
+// one small flood PATH packet with the client's inbound path: the client learns its path to us and
+// answers with its reciprocal path (DIRECT), which gives us the direct path for the history
+bool MyMesh::sendPathDiscovery(ClientInfo* c) {
+  for (int i = 0; i < 4; i++) {
+    InPath& ip = _in_paths[i];
+    if (memcmp(ip.key, c->id.pub_key, 4) != 0 || ip.when == 0) continue;
+    if (_ms->getMillis() - ip.when > 30UL * 60UL * 1000UL) return false;   // too old
+    mesh::Packet* p = createPathReturn(c->id, c->shared_secret, ip.path, ip.len, 0, NULL, 0);
+    if (p == NULL) return false;
+    sendFloodScoped(default_scope, p, 0, _prefs.path_hash_mode + 1);
+    tagTx(p, TR_HIST);
+    _sstats.discover++;
+    return true;
+  }
+  return false;
+}
+
+void MyMesh::rememberLateAck(ClientInfo* c) {
+  LateAck& a = _late_acks[_late_idx];
+  _late_idx = (_late_idx + 1) % 8;
+  a.ack = c->extra.room.pending_ack;
+  a.post_ts = c->extra.room.push_post_timestamp;
+  memcpy(a.key, c->id.pub_key, 4);
+  a.until = futureMillis(LATE_ACK_MILLIS);
+}
+
+bool MyMesh::matchLateAck(uint32_t ack) {
+  for (int j = 0; j < 8; j++) {
+    LateAck& a = _late_acks[j];
+    if (a.ack == 0 || a.ack != ack) continue;
+    bool valid = !millisHasNowPassed(a.until);
+    a.ack = 0;
+    if (!valid) return false;
+    _sstats.late_acks++;
+    for (int i = 0; i < acl.getNumClients(); i++) {
+      ClientInfo* c = acl.getClientByIdx(i);
+      if (memcmp(c->id.pub_key, a.key, 4) != 0) continue;
+      // the client did get this post: move on (instead of a retry), unless a different post is pending
+      if (c->extra.room.sync_since < a.post_ts
+          && (c->extra.room.pending_ack == 0 || c->extra.room.push_post_timestamp == a.post_ts)) {
+        c->extra.room.sync_since = a.post_ts;
+        if (c->extra.room.sync_flags & RS_PUSH_HIST) {
+          c->extra.room.sync_flags &= ~RS_PUSH_HIST;
+          if (_hist_busy == i) _hist_busy = -1;
+        }
+        if (c->extra.room.pending_ack) rememberLateAck(c);   // its ACK may still come: do not forward it either
+        c->extra.room.pending_ack = 0;
+        c->extra.room.hist_tries = 0;
+        c->extra.room.push_failures = 0;
+      }
+      break;
+    }
+    return true;
+  }
+  return false;
+}
+
+static void appendTraffic(char* out, size_t sz, const char* name, const TrafficStats& t) {
+  size_t l = strlen(out);
+  snprintf(out + l, sz - l, "%s D=%lu F=%lu fail=%lu air=%lus", name, (unsigned long)t.direct, (unsigned long)t.flood,
+           (unsigned long)t.fail, (unsigned long)(t.air_ms / 1000));
+}
+
+bool MyMesh::handleSyncCommand(char* command, char* reply) {
+  // --- settings ---
+  if (strcmp(command, "get room.store.max") == 0) { sprintf(reply, "> %u", _sync.store_max); return true; }
+  if (strcmp(command, "get room.hist.first") == 0) { sprintf(reply, "> %u", _sync.hist_first); return true; }
+  if (strcmp(command, "get room.hist.relogin") == 0) { sprintf(reply, "> %u", _sync.hist_relogin); return true; }
+  if (strcmp(command, "get room.hist.path") == 0) {
+    strcpy(reply, _sync.hist_path == HIST_PATH_FLOOD ? "> flood" : "> direct");
+    return true;
+  }
+  if (strncmp(command, "set room.store.max ", 19) == 0) {
+    char* a = command + 19;
+    int v = atoi(a);
+    while (*a == ' ') a++;
+    while (*a >= '0' && *a <= '9') a++;
+    if (v < 1 || v > MAX_UNSYNCED_POSTS) { sprintf(reply, "ERR: room.store.max 1..%d", MAX_UNSYNCED_POSTS); return true; }
+    uint16_t used = storedPostCount();
+    if (v < (int)used) {   // posts would be lost: explicit confirmation
+      char warn[80], cmdline[40];
+      snprintf(warn, sizeof(warn), "deletes the oldest %u of %u stored posts", (unsigned)(used - v), (unsigned)used);
+      snprintf(cmdline, sizeof(cmdline), "set room.store.max %d", v);
+      if (!checkConfirm(CONFIRM_STORE_MAX, a, warn, cmdline, reply)) return true;
+      _sync.floor_seq = _next_seq > (uint32_t)v ? _next_seq - v : 0;
+    }
+    _sync.store_max = v;
+    trimToStoreMax();
+    if (saveSyncSettings()) sprintf(reply, "OK - room.store.max %d (%u posts stored)", v, storedPostCount());
+    else strcpy(reply, "ERR: could not save (store not available)");
+    return true;
+  }
+  if (strncmp(command, "set room.hist.first ", 20) == 0 || strncmp(command, "set room.hist.relogin ", 22) == 0) {
+    bool first = command[14] == 'f';
+    const char* a = command + (first ? 20 : 22);
+    int v = atoi(a);
+    if (*a < '0' || *a > '9' || v < 0 || v > SYNC_HIST_LIMIT) { sprintf(reply, "ERR: 0..%d", SYNC_HIST_LIMIT); return true; }
+    if (first) _sync.hist_first = v; else _sync.hist_relogin = v;
+    strcpy(reply, saveSyncSettings() ? "OK" : "ERR: could not save (store not available)");
+    return true;
+  }
+  if (strncmp(command, "set room.hist.path ", 19) == 0) {
+    const char* a = command + 19;
+    if (strcmp(a, "direct") == 0) _sync.hist_path = HIST_PATH_DIRECT;
+    else if (strcmp(a, "flood") == 0) _sync.hist_path = HIST_PATH_FLOOD;
+    else { strcpy(reply, "ERR: room.hist.path direct|flood"); return true; }
+    strcpy(reply, saveSyncSettings() ? "OK" : "ERR: could not save (store not available)");
+    return true;
+  }
+  // --- diagnosis ---
+  if (strcmp(command, "room.sync") == 0) {
+    airRefill(&_hist_air, _ms->getMillis());
+    snprintf(reply, MAX_POST_TEXT_LEN, "store %u/%u first=%u relogin=%u path=%s hist: sent=%lu ok=%lu retry=%lu skip=%lu disc=%lu late=%lu budget=%lus",
+      storedPostCount(), _sync.store_max, _sync.hist_first, _sync.hist_relogin, _sync.hist_path ? "flood" : "direct",
+      (unsigned long)_sstats.hist_sent, (unsigned long)_sstats.hist_acked, (unsigned long)_sstats.hist_retries,
+      (unsigned long)_sstats.hist_skipped, (unsigned long)_sstats.discover, (unsigned long)_sstats.late_acks,
+      (unsigned long)(_hist_air.tokens_ms / 1000));
+    return true;
+  }
+  if (strcmp(command, "room.traffic") == 0) {
+    char b[200];
+    if (_cli_out) {
+      const char* names[TR_NUM] = { "room (all)   ", "room history ", "repeater id  ", "forwarded    " };
+      TrafficStats all_room = _traffic[TR_ROOM];
+      all_room.direct += _traffic[TR_HIST].direct; all_room.flood += _traffic[TR_HIST].flood;
+      all_room.fail += _traffic[TR_HIST].fail; all_room.air_ms += _traffic[TR_HIST].air_ms;
+      for (int i = 0; i < TR_NUM; i++) {
+        b[0] = 0;
+        appendTraffic(b, sizeof(b), names[i], i == TR_ROOM ? all_room : _traffic[i]);
+        strcat(b, "\r\n");
+        _cli_out->write((const uint8_t*)b, strlen(b));
+      }
+      snprintf(b, sizeof(b), "pushes: live %lu (retries %lu), history %lu (retries %lu, acked %lu, skipped %lu), discoveries %lu, late ACKs %lu\r\n",
+        (unsigned long)_sstats.live_sent, (unsigned long)_sstats.live_retries, (unsigned long)_sstats.hist_sent,
+        (unsigned long)_sstats.hist_retries, (unsigned long)_sstats.hist_acked, (unsigned long)_sstats.hist_skipped,
+        (unsigned long)_sstats.discover, (unsigned long)_sstats.late_acks);
+      _cli_out->write((const uint8_t*)b, strlen(b));
+      strcpy(reply, "OK");
+    } else {   // LoRa admin CLI: one short line
+      b[0] = 0;
+      appendTraffic(b, sizeof(b), "R", _traffic[TR_ROOM]);
+      appendTraffic(b, sizeof(b), " H", _traffic[TR_HIST]);
+      appendTraffic(b, sizeof(b), " P", _traffic[TR_RPT]);
+      appendTraffic(b, sizeof(b), " W", _traffic[TR_FWD]);
+      StrHelper::strncpy(reply, b, MAX_POST_TEXT_LEN);
+    }
+    return true;
+  }
+  if (strcmp(command, "config.backup") == 0) {
+    if (_cli_out == NULL) { strcpy(reply, "ERR: only via USB or Ethernet CLI"); return true; }
+    writeConfigBackup(*_cli_out);
+    strcpy(reply, "OK - backup done (no keys, no passwords)");
+    return true;
+  }
+#if ROOM_RPT_ID_ACTIVE
+  // --- separate advert intervals of the repeater identity ---
+  if (strcmp(command, "get rpt.advert.interval") == 0) {
+    if (_rpt_adv_local < 0) strcpy(reply, "> room"); else sprintf(reply, "> %d", _rpt_adv_local);
+    return true;
+  }
+  if (strcmp(command, "get rpt.flood.advert.interval") == 0) {
+    if (_rpt_adv_flood < 0) strcpy(reply, "> room"); else sprintf(reply, "> %d", _rpt_adv_flood);
+    return true;
+  }
+  if (strncmp(command, "set rpt.advert.interval ", 24) == 0 || strncmp(command, "set rpt.flood.advert.interval ", 30) == 0) {
+    bool flood = command[8] == 'f';
+    const char* a = command + (flood ? 30 : 24);
+    int v;
+    if (strcmp(a, "room") == 0) v = -1;
+    else if (*a >= '0' && *a <= '9') v = atoi(a);
+    else { strcpy(reply, "ERR: number or 'room'"); return true; }
+    if (!flood && v > 0 && (v < 60 || v > 240)) { strcpy(reply, "ERR: 60-240 minutes, 0 = off, room = like the room"); return true; }
+    if (flood && v > 0 && (v < 3 || v > 168)) { strcpy(reply, "ERR: 3-168 hours, 0 = off, room = like the room"); return true; }
+    if (flood) _rpt_adv_flood = v; else _rpt_adv_local = v;
+    updateRptAdvertTimers();
+    strcpy(reply, saveRptAdvert() ? "OK" : "ERR: could not save (store not available)");
+    return true;
+  }
+#endif
+  return false;
+}
+
+void MyMesh::writeConfigBackup(Print& out) {
+  char b[200], cmd[48], reply[170];
+  out.print("# MeshCore room server configuration backup\r\n");
+  snprintf(b, sizeof(b), "# firmware %s (%s), node %s\r\n", FIRMWARE_VERSION, FIRMWARE_BUILD_DATE, _prefs.node_name);
+  out.print(b);
+  out.print("# Contains no private keys and no passwords. Restore: web interface (Einstellungen),\r\n"
+            "# or paste the lines into the CLI. 'set radio' takes effect after a reboot.\r\n");
+  for (unsigned i = 0; i < BACKUP_SET_KEY_COUNT; i++) {
+    snprintf(cmd, sizeof(cmd), "get %s", BACKUP_SET_KEYS[i]);
+    reply[0] = 0;
+    Print* saved = _cli_out;
+    _cli_out = NULL;
+    handleCommand(0, cmd, reply);
+    _cli_out = saved;
+    if (reply[0] == '>' && reply[1] == ' ' && reply[2]) {
+      char* v = &reply[2];
+      size_t n = strlen(v);
+      if (n > 10 && strcmp(v + n - 10, " (default)") == 0) {
+        if (strcmp(BACKUP_SET_KEYS[i], "repeater.name") == 0) { snprintf(b, sizeof(b), "set repeater.name default\r\n"); out.print(b); continue; }
+        v[n - 10] = 0;
+      }
+      snprintf(b, sizeof(b), "set %s %s\r\n", BACKUP_SET_KEYS[i], v);
+    } else {
+      snprintf(b, sizeof(b), "# %s: not available\r\n", BACKUP_SET_KEYS[i]);
+    }
+    out.print(b);
+  }
+#if ROOM_BATT_WARN_ACTIVE
+  out.print(_batt_warn_on ? "room.batt warn on\r\n" : "room.batt warn off\r\n");
+#endif
+#if ROOM_NET_CONFIG_ACTIVE
+  if (_netcfg) {
+    snprintf(b, sizeof(b), "ntp.set %s\r\n", _netcfg->ntp_host);
+    out.print(b);
+    out.print("# Ethernet address (eth.ip / eth.dhcp) is not restored automatically: set it by hand if needed\r\n");
+  }
+#endif
+}
+
+bool MyMesh::restoreConfigLine(char* line, char* reply) {
+  if (!restoreLineAllowed(line)) {
+    strcpy(reply, "ERR - not allowed in a restore");
+    return false;
+  }
+  handleCommand(0, line, reply);
+  return true;
+}
+#endif
+
+#if ROOM_RPT_ID_ACTIVE
+/* ---------------- custom.7: separate advert intervals of the repeater identity ---------------- */
+#define RPT_ADV_FILE "/room/rptadv"
+
+void MyMesh::loadRptAdvert() {
+  _rpt_adv_local = _rpt_adv_flood = -1;   // default: like the room (behaviour of custom.5/6)
+  uint8_t buf[6];
+  if (_post_store.readFile(RPT_ADV_FILE, buf, sizeof(buf)) == 6 && buf[0] == 'A' && buf[1] == 1) {
+    int16_t l, f;
+    memcpy(&l, &buf[2], 2); memcpy(&f, &buf[4], 2);
+    if (l == -1 || l == 0 || (l >= 60 && l <= 240)) _rpt_adv_local = l;
+    if (f == -1 || f == 0 || (f >= 3 && f <= 168)) _rpt_adv_flood = f;
+  }
+}
+
+bool MyMesh::saveRptAdvert() {
+  if (_post_store.getState() != PostStore::ST_OK) return false;
+  uint8_t buf[6] = { 'A', 1 };
+  memcpy(&buf[2], &_rpt_adv_local, 2); memcpy(&buf[4], &_rpt_adv_flood, 2);
+  return _post_store.writeFileAtomic(RPT_ADV_FILE, buf, sizeof(buf));
+}
+
+// own timers only for own intervals; with 'room' the repeater advert follows the room advert (2 s later)
+void MyMesh::updateRptAdvertTimers() {
+  _next_rpt_local = _rpt_adv_local > 0 ? futureMillis((uint32_t)_rpt_adv_local * 60UL * 1000UL) : 0;
+  _next_rpt_flood = _rpt_adv_flood > 0 ? futureMillis((uint32_t)_rpt_adv_flood * 3600UL * 1000UL) : 0;
+}
+
+bool MyMesh::rptHidden() const {
+  int l = _rpt_adv_local < 0 ? _prefs.advert_interval : _rpt_adv_local;
+  int f = _rpt_adv_flood < 0 ? _prefs.flood_advert_interval : _rpt_adv_flood;
+  return l == 0 && f == 0;
 }
 #endif

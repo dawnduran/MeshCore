@@ -27,6 +27,7 @@
 #include <target.h>
 #include "PostStore.h"
 #include "MemberStore.h"
+#include "SyncPolicy.h"
 
 /* ------------------------------ Config -------------------------------- */
 
@@ -122,6 +123,25 @@ struct RepeatStats {
 // custom.4a: network settings (static IP / DHCP / NTP) stored in the post store FS
 #define ROOM_NET_CONFIG_ACTIVE 1
 #include <helpers/nrf52/EthernetNetConfig.h>
+#endif
+
+#if ROOM_PERSIST_ACTIVE
+// custom.7: network-friendly sync (store size, history limits, history path, airtime budget, traffic stats)
+#define ROOM_SYNC_ACTIVE 1
+enum { TR_ROOM = 0, TR_HIST, TR_RPT, TR_FWD, TR_NUM };   // traffic classes (TR_HIST is part of the room's traffic)
+struct TrafficStats { uint32_t direct, flood, fail, air_ms; };
+struct SyncStats {
+  uint32_t hist_sent;       // history pushes sent (incl. retries)
+  uint32_t hist_acked;      // history posts confirmed by the client
+  uint32_t hist_retries;    // history retries
+  uint32_t hist_skipped;    // stored posts NOT delivered because of the history limits / give-up
+  uint32_t hist_giveup;     // sessions in which the remaining history was given up
+  uint32_t discover;        // path discoveries sent (small flood PATH packets)
+  uint32_t live_sent;       // live pushes sent (incl. retries)
+  uint32_t live_retries;
+  uint32_t late_acks;       // ACKs that arrived after the timeout (not forwarded, post counted as delivered)
+  uint32_t budget_waits;    // history push postponed (airtime budget / busy channel)
+};
 #endif
 
 #if defined(ROOM_BATT_WARN) && ROOM_BATT_WARN && ROOM_PERSIST_ACTIVE
@@ -248,6 +268,49 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   bool handleBattCommand(char* command, char* reply);
   static uint8_t battPercent(uint16_t mv);
 #endif
+#if ROOM_SYNC_ACTIVE
+  SyncSettings _sync;
+  AirBucket _hist_air;
+  int _hist_busy;                  // ACL index with a history push in flight, -1 = none
+  unsigned long _hist_next_ok;     // gap between two history pushes (all clients)
+  struct LateAck { uint32_t ack; uint32_t post_ts; uint8_t key[4]; unsigned long until; };
+  LateAck _late_acks[8];
+  uint8_t _late_idx;
+  struct InPath { uint8_t key[4]; uint8_t len; uint8_t path[MAX_PATH_SIZE]; unsigned long when; };
+  InPath _in_paths[4];             // last inbound flood paths (for a limited path discovery)
+  uint8_t _in_path_idx;
+  TrafficStats _traffic[TR_NUM];
+  SyncStats _sstats;
+  struct TxTag { mesh::Packet* pkt; uint8_t cls; unsigned long when; };
+  #define TX_TAGS 32   // == packet pool size
+  TxTag _tx_tags[TX_TAGS];
+  uint8_t _tx_tag_rr;
+  void tagTx(mesh::Packet* pkt, uint8_t cls);
+  void countTx(mesh::Packet* pkt, int len, bool ok);
+  void loadSyncSettings();
+  bool saveSyncSettings();
+  void beginSyncSession(ClientInfo* c, uint32_t client_since, bool login);
+  bool historyReady(ClientInfo* c, int idx);
+  void giveUpHistory(ClientInfo* c);
+  void noteInboundPath(ClientInfo* c, const mesh::Packet* pkt);
+  bool sendPathDiscovery(ClientInfo* c);
+  void rememberLateAck(ClientInfo* c);
+  bool matchLateAck(uint32_t ack);
+  void trimToStoreMax();
+  uint16_t storedPostCount();
+  bool handleSyncCommand(char* command, char* reply);
+  void sendDirectLowPri(mesh::Packet* pkt, const uint8_t* path, uint8_t path_len);
+#endif
+#if ROOM_RPT_ID_ACTIVE
+  // custom.7: separate advert intervals for the repeater identity (-1 = same as the room)
+  int16_t _rpt_adv_local;          // minutes
+  int16_t _rpt_adv_flood;          // hours
+  unsigned long _next_rpt_local, _next_rpt_flood;
+  void loadRptAdvert();
+  bool saveRptAdvert();
+  void updateRptAdvertTimers();
+  bool rptHidden() const;
+#endif
 #if ROOM_NET_CONFIG_ACTIVE
   EthNetConfig* _netcfg;
   bool saveNetConfig();
@@ -265,7 +328,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 
   void addPost(ClientInfo* client, const char* postData);
   void storePost(const mesh::Identity& author, const char* postData);
-  void pushPostToClient(ClientInfo* client, PostInfo& post);
+  void pushPostToClient(ClientInfo* client, PostInfo& post, bool hist = false);
   uint8_t getUnsyncedCount(ClientInfo* client);
   bool processAck(const uint8_t *data);
   mesh::Packet* createSelfAdvert();
@@ -373,6 +436,10 @@ public:
   void setLoggingOn(bool enable) override { _logging = enable; }
   void setCliOutput(Print* out) { _cli_out = out; }
   void writeStatusJson(Print& out);         // custom.4b: status for the web interface
+#if ROOM_SYNC_ACTIVE
+  void writeConfigBackup(Print& out);       // custom.7: settings as CLI lines (no keys, no passwords)
+  bool restoreConfigLine(char* line, char* reply);   // custom.7: one whitelisted backup line
+#endif
 #if ROOM_RPT_ID_ACTIVE
   void setRepeaterIdentity(const mesh::LocalIdentity& id, bool ok) { _rpt_id = id; _rpt_ok = ok; _room_pub = mesh::Identity(self_id.pub_key); }
   bool hasRepeaterIdentity() const { return _rpt_ok; }

@@ -29,6 +29,14 @@ struct ClientInfo {
       uint32_t push_post_timestamp;
       unsigned long ack_timeout;
       uint8_t  push_failures;
+      // custom.7 (room server, transient): network-friendly history sync, see SyncPolicy.h
+      uint8_t  sync_flags;        // RS_* flags
+      uint8_t  hist_tries;        // attempts for the current history post
+      uint8_t  hist_fails;        // history posts given up (timeouts) in this session
+      uint32_t hist_until;        // posts up to this timestamp are history in this session
+      unsigned long hist_pause;   // millis: no history push before this
+      unsigned long hist_session; // millis: start of the current sync session
+      uint8_t  hist_discover;     // path discoveries sent in this session
     } room;
     struct {
       uint32_t expiry_timestamp;  // epoch seconds
