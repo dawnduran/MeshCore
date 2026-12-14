@@ -52,8 +52,26 @@ pio run -e RAK_4631_room_server_ethernet_custom -t create_uf2
 **Diagnosis (custom.6c)**
 - `room.logins`: the last 8 login attempts incl. refused ones (key prefix, age, result, route, hops, SNR).
 
+**Network-friendly sync (custom.7)**
+- Only three new settings (CLI `get/set`, web interface, stored in `/room/sync`):
+  `room.store.max` 1–256 (default 256; a reduction that deletes posts needs a confirmation),
+  `room.hist.first` 0–32 (posts for a first login, default 5), `room.hist.relogin` 0–32 (catch-up on a re-login, default 10).
+- History path option `room.hist.path direct|flood` (default `direct`): history only over a known direct path,
+  at most 2 small path discoveries per session, never flooded; `flood` allows flooding like the official firmware.
+- Built in, not configurable: history has a low queue priority and only goes out when the queue is empty,
+  one history transfer at a time for all clients, gap ≥ 3 s / 3× airtime, history airtime ≤ 1 % of the time
+  (36 s per hour), duty-cycle budget must be at least half full, 2 attempts per history post, give-up after
+  2 failed posts. What a client acknowledged is never sent again (repeated logins, reboots). Late ACKs are
+  recognised and not forwarded by the repeater identity. Skipped posts are counted, never reported as delivered.
+- `room.sync` (settings and counters), `room.traffic` (direct / flood / failed / airtime for room server,
+  history, repeater identity and forwarded packets separately), also in the web status.
+- Separate advert intervals for the repeater identity: `set rpt.advert.interval <60-240|0|room>`,
+  `set rpt.flood.advert.interval <3-168|0|room>` (default `room` = same as the room server, as before).
+- Configuration backup and restore without keys and passwords: `config.backup` (USB/Telnet), web: download and
+  restore (only whitelisted `set` lines are accepted).
+
 ## Notes
 
 - After flashing, clients have to log in to the room again.
 - Changing radio parameters takes effect after a reboot. Wrong values disconnect the device from the mesh.
-- Resource use (Ethernet build): RAM about 102.5 KB, flash about 566 KB of 712 KB.
+- Resource use (Ethernet build, custom.7): RAM about 104.5 KB, flash about 581 KB of 712 KB.
