@@ -7,6 +7,9 @@ RAK13800 Ethernet module (W5100S). Based on tag `room-server-v1.19.0`. All chang
 
 > Use at your own risk. This is not an official MeshCore release. Back up your device before flashing.
 
+**Documentation:** full feature description in [docs/room_server_custom.md](docs/room_server_custom.md),
+all additional CLI commands in [docs/room_server_custom_cli.md](docs/room_server_custom_cli.md).
+
 ## Build environments
 
 | Environment | Content |
