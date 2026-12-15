@@ -1,7 +1,7 @@
 # MeshCore Room Server – Custom Firmware
 
 Unofficial extension of the MeshCore **room server** (based on `room-server-v1.19.0`).
-Current version: **v1.19.0-custom.7b**.
+Current version: **v1.19.0-custom.8**.
 
 - **Download:** [Releases](https://github.com/dawnduran/MeshCore/releases)
 - **All commands:** [CLI command list](docs/room_server_custom_cli.md)
@@ -78,6 +78,22 @@ Current version: **v1.19.0-custom.7b**.
 - XIAO: on first start run `room.format`. Without a battery, switch off the warning with `room.batt warn off`.
 
 ## Build
+
+## What's new in custom.8
+
+Security fixes based on community feedback (thanks to marcelverdult).
+
+**Repeater access**
+- Only the **admin** can log in at the repeater contact.
+- The room password no longer opens the repeater (status, battery, neighbours).
+
+**Member list protection**
+- Guests (no own password) are still shown in the member list.
+- At most **10 new entries per hour**, so nobody can fill the list with a script.
+- When the list is full, the oldest inactive guest is replaced. **Members with their own password are never removed.**
+
+**Clock protection**
+- The device only accepts NTP answers to its own requests. Fake time packets from the LAN are ignored.
 
 | Device | Environment |
 |---|---|
